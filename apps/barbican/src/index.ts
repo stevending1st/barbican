@@ -1,5 +1,5 @@
 /** 瓮城常驻 worker（域 3 · 可信执行）：监听 tmp/inbound → 沙箱执行 → 结果落盘 → 清理任务文件。
- *  M2 范围：FR-301~304 + FR-306 结果通路；出口审计与脱敏（FR-305）M6 落地。
+ *  范围：FR-301~304 + FR-306 结果通路；出口审计与脱敏（FR-305）已落地，见 sanitize.ts。
  *  任务文件由域 2 经 renameSync 原子摆渡而来（FR-204），'add' 事件即完整文件。 */
 import { mkdirSync, readFileSync, writeFileSync, unlinkSync, existsSync } from 'node:fs';
 import path from 'node:path';
@@ -15,6 +15,7 @@ import {
 import { resolveRepoRoot } from '@barbican/shared/node';
 import { createDbBridge } from './db.js';
 import { createSandboxRunner } from './sandbox.js';
+import { sanitizeRows, sanitizeText } from './sanitize.js';
 
 const log = (...args: unknown[]) => console.log('[瓮城]', ...args);
 
@@ -51,21 +52,22 @@ async function main(): Promise<void> {
     try {
       const code = readFileSync(taskPath, 'utf8');
       const result = await runner.runTask(code);
+      // FR-305：落盘前脱敏——行值与错误消息同一规则（插入点即唯一出口）。
       outcome = result.ok
-        ? { taskId, ok: true, rows: result.rows }
-        : { taskId, ok: false, code: result.code, message: result.message, domain: 'barbican' };
+        ? { taskId, ok: true, rows: sanitizeRows(result.rows) }
+        : { taskId, ok: false, code: result.code, message: sanitizeText(result.message), domain: 'barbican' };
     } catch (err) {
       // 单任务失败对主进程零影响（PRD 非功能需求）；此层仅兜住文件读写异常。
       outcome = {
         taskId,
         ok: false,
         code: ERROR_CODES.UNKNOWN,
-        message: err instanceof Error ? err.message : String(err),
+        message: sanitizeText(err instanceof Error ? err.message : String(err)),
         domain: 'barbican',
       };
     }
 
-    // FR-306：结果落盘（脱敏层 M6 接入）；随后删除任务文件（外网副本已由 gate renameSync 销毁）。
+    // FR-306：结果落盘（FR-305 脱敏已在 outcome 构造处接入）；随后删除任务文件（外网副本已由 gate renameSync 销毁）。
     const outName = outcome.ok ? resultFileName(taskId) : errorFileName(taskId);
     writeFileSync(path.join(resultsDir, outName), JSON.stringify(outcome, null, 2), 'utf8');
     try {
