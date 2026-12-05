@@ -55,8 +55,10 @@ export interface TaskFailure {
 
 export type TaskOutcome = TaskSuccess | TaskFailure;
 
-/** 密钥环境变量名（FR-105 / FR-203：私钥与公钥均以环境变量指定的文件路径注入）。 */
+/** 跨域环境变量名（密钥 FR-105 / FR-203：以环境变量指定的文件路径注入；数据库 FR-302）。 */
 export const ENV_KEYS = {
   scoutPrivateKeyPath: 'SCOUT_PRIVATE_KEY_PATH',
   gatePublicKeyPath: 'GATE_PUBLIC_KEY_PATH',
+  /** 域 3 SQLite 数据库文件路径（只读连接目标；未设置时默认仓库根 demo.db）。 */
+  barbicanDbPath: 'BARBICAN_DB_PATH',
 } as const;

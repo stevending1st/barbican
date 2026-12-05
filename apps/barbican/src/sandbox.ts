@@ -1,0 +1,108 @@
+/** QuickJS-WASM 沙箱 runner（FR-301 / FR-303）：Wasm 进程级复用、每任务新建 context、超时熔断。
+ *  能力接法为方案 A（spike 已验证）：nodeModules 注入 @barbican/cap 薄包装 → 转发 env.dbQuery。 */
+import qjsWasmfile from '@jitl/quickjs-ng-wasmfile-release-sync';
+import { loadQuickJs, type LoadQuickJsOptions } from '@sebastianwessel/quickjs';
+import { CAP_MODULE, ERROR_CODES, LIMITS, type DbRow, type ErrorCode } from '@barbican/shared';
+import type { DbBridge } from './db.js';
+
+// 上游打包缺陷（spike 实测）：wasmfile 包未声明 type:module，exports.types 指向 CJS 形态
+// 的 d.ts；运行时走 .mjs 真 ESM，default export 即 variant 本身，故仅在此做类型层矫正。
+const variant = qjsWasmfile as unknown as LoadQuickJsOptions;
+
+/** 白名单能力模块源码（能力模块库唯一成员；唯一导出 db，唯一宿主面 env.dbQuery）。
+ *  以源码字符串经 nodeModules 内联挂载（NestedDirectoryJSON），无需落盘目录。 */
+const CAP_MODULE_SOURCE = `
+export const db = {
+  query: (sql, params) => env.dbQuery(sql, params),
+};
+`;
+
+/** 内存/栈限制（FR-301 未指定数值；此为本项目工作负载的合理值，压测后可调）。 */
+const MEMORY_LIMIT_BYTES = 16 * 1024 * 1024;
+const MAX_STACK_SIZE_BYTES = 1024 * 1024;
+
+/** 墙钟兜底宽限：executionTimeout 熔断 + 库超时后清理窗口（≤1s）之外再留余量。
+ *  已知局限：better-sqlite3 为同步调用，卡在宿主慢查询时事件循环被阻塞，本兜底只能在
+ *  宿主返回后触发；真正的异步打断需 worker 线程（roadmap）。演示库仅千行级，不触及此场景。 */
+const WALL_CLOCK_MARGIN_MS = 2_000;
+
+export type TaskRunOutcome =
+  | { ok: true; rows: DbRow[] }
+  | { ok: false; code: ErrorCode; message: string };
+
+export interface SandboxRunner {
+  /** 启动预热：先跑一个最小任务，完成 WASM/context 冷启动（PRD 6.1）。 */
+  warmUp(): Promise<void>;
+  /** 新 context 执行一个任务源码；单任务失败不影响进程存活（PRD 非功能需求）。 */
+  runTask(code: string): Promise<TaskRunOutcome>;
+}
+
+export async function createSandboxRunner(db: DbBridge): Promise<SandboxRunner> {
+  // Wasm 模块进程级复用：只 load 一次；runSandboxed 每次调用新建 QuickJS context
+  // （spike TEST D 实测跨任务状态零泄漏）。
+  const { runSandboxed } = await loadQuickJs(variant);
+
+  const sandboxOptions = () => ({
+    allowFetch: false, // FR-301：网络真闸死（spike 实测 fetch 调用即抛）
+    allowFs: false, // FR-301：无 fs 能力
+    env: { dbQuery: db.query }, // FR-301：env 仅注入能力桥接这一个宿主函数
+    // FR-302：仅挂载白名单能力模块，其余模块一律不挂载。
+    nodeModules: { [CAP_MODULE]: { 'index.js': CAP_MODULE_SOURCE } },
+    executionTimeout: LIMITS.execTimeoutMs, // FR-303：5000ms 熔断
+    memoryLimit: MEMORY_LIMIT_BYTES,
+    maxStackSize: MAX_STACK_SIZE_BYTES,
+    // 不设 dangerousSync（FR-301 明确禁用）；console 等其余选项保持默认。
+  });
+
+  const execute = async (code: string): Promise<TaskRunOutcome> => {
+    // FR-303 墙钟兜底：防 runSandboxed 在极端情形下永不 settle。
+    let wallClockTimer: ReturnType<typeof setTimeout> | undefined;
+    const wallClock = new Promise<never>((_resolve, reject) => {
+      wallClockTimer = setTimeout(() => reject(new Error('WALL_CLOCK')), LIMITS.execTimeoutMs + WALL_CLOCK_MARGIN_MS);
+    });
+    wallClock.catch(() => undefined); // 竞速由本侧获胜时避免 unhandled rejection
+
+    try {
+      const result = await Promise.race([
+        runSandboxed(async ({ evalCode }) => evalCode(code), sandboxOptions()),
+        wallClock,
+      ]);
+
+      if (result.ok) {
+        // 任务代码约定（FR-103）：export default 结果数组；边界校验形态。
+        if (!Array.isArray(result.data)) {
+          return { ok: false, code: ERROR_CODES.SANDBOX_ERROR, message: '任务未返回结果数组（export default 须为 rows 数组）' };
+        }
+        return { ok: true, rows: result.data as DbRow[] };
+      }
+
+      // 失败路径一：宿主侧已记录的 DB 错误（guest 异常穿越边界可能丢失 name/message，
+      // 故优先取宿主记录，错误码精确）。
+      const dbError = db.takeLastError();
+      if (dbError) return { ok: false, code: dbError.code, message: dbError.message };
+
+      // 失败路径二：库侧 setTimeout 熔断（createEvalCodeFunction 实现：error.name === 'ExecutionTimeout'）。
+      if (result.error.name === 'ExecutionTimeout') {
+        return { ok: false, code: ERROR_CODES.EXEC_TIMEOUT, message: `执行超时（超过 ${LIMITS.execTimeoutMs}ms）` };
+      }
+
+      // 失败路径三：guest 侧 JS/模块加载错误（如非白名单 import、语法错误）。
+      return { ok: false, code: ERROR_CODES.SANDBOX_ERROR, message: result.error.message || result.error.name };
+    } catch (err) {
+      // 墙钟兜底触发，或 runSandboxed 自身抛出（宿主侧异常）。
+      if (err instanceof Error && err.message === 'WALL_CLOCK') {
+        return { ok: false, code: ERROR_CODES.EXEC_TIMEOUT, message: `执行超时（墙钟兜底，超过 ${LIMITS.execTimeoutMs + WALL_CLOCK_MARGIN_MS}ms）` };
+      }
+      return { ok: false, code: ERROR_CODES.SANDBOX_ERROR, message: err instanceof Error ? err.message : String(err) };
+    } finally {
+      clearTimeout(wallClockTimer);
+    }
+  };
+
+  return {
+    warmUp: async () => {
+      await execute('export default []');
+    },
+    runTask: execute,
+  };
+}
