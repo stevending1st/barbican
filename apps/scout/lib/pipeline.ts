@@ -10,7 +10,7 @@ export type PipelineStage = 'request' | 'llm' | 'ast' | 'sign';
 
 export type PipelineResult =
   | { ok: true; taskId: string }
-  | { ok: false; stage: PipelineStage; reason: string };
+  | { ok: false; stage: PipelineStage; reason: string; code?: string };
 
 const MAX_QUESTION_LENGTH = 2000;
 
@@ -22,7 +22,7 @@ export async function runPipeline(rawQuestion: string): Promise<PipelineResult> 
     return { ok: false, stage: 'request', reason: `问题过长（上限 ${MAX_QUESTION_LENGTH} 字符）` };
   }
 
-  let lastFailure: { stage: PipelineStage; reason: string } | null = null;
+  let lastFailure: { stage: PipelineStage; reason: string; code?: string } | null = null;
   for (let attempt = 1; attempt <= 2; attempt++) {
     let raw: string;
     try {
@@ -50,10 +50,10 @@ export async function runPipeline(rawQuestion: string): Promise<PipelineResult> 
         return { ok: false, stage: 'sign', reason: err instanceof Error ? err.message : String(err) };
       }
     }
-    lastFailure = { stage: 'ast', reason: review.reason };
+    lastFailure = { stage: 'ast', reason: review.reason, code };
   }
 
   // 两次尝试均失败（循环出口必已置 lastFailure，?? 仅为类型收敛）。
   const last = lastFailure ?? { stage: 'llm' as PipelineStage, reason: '生成失败' };
-  return { ok: false, stage: last.stage, reason: `${last.reason}（重试后仍未通过）` };
+  return { ok: false, stage: last.stage, reason: `${last.reason}（重试后仍未通过）`, code: last.code };
 }
