@@ -10,6 +10,7 @@
   "scripts": {
     "build": "pnpm --filter @barbican/shared build && pnpm -r build",
     "gen-keys": "node scripts/gen-keys.mjs",
+    "seed-demo": "node scripts/seed-demo-db.mjs",
     "dev:scout": "pnpm --filter @barbican/scout dev",
     "dev:gate": "pnpm --filter @barbican/gate dev",
     "dev:barbican": "pnpm --filter @barbican/barbican dev"
