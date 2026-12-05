@@ -3,7 +3,6 @@
  *  任务文件由域 2 经 renameSync 原子摆渡而来（FR-204），'add' 事件即完整文件。 */
 import { mkdirSync, readFileSync, writeFileSync, unlinkSync, existsSync } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import chokidar from 'chokidar';
 import {
   DIRS,
@@ -13,25 +12,14 @@ import {
   errorFileName,
   type TaskOutcome,
 } from '@barbican/shared';
+import { resolveRepoRoot } from '@barbican/shared/node';
 import { createDbBridge } from './db.js';
 import { createSandboxRunner } from './sandbox.js';
 
 const log = (...args: unknown[]) => console.log('[瓮城]', ...args);
 
-/** 摆渡目录根解析：从本文件上溯查找 pnpm-workspace.yaml（与 cwd 无关，tsx/dist 皆可）。
- *  三域路径的统一设计在 M3 落地（见 gate 骨架注释），此处先保证 barbican 可独立运行。 */
-function findRepoRoot(): string {
-  let dir = path.dirname(fileURLToPath(import.meta.url));
-  for (;;) {
-    if (existsSync(path.join(dir, 'pnpm-workspace.yaml'))) return dir;
-    const parent = path.dirname(dir);
-    if (parent === dir) throw new Error('未能定位仓库根（上溯未见 pnpm-workspace.yaml）');
-    dir = parent;
-  }
-}
-
 async function main(): Promise<void> {
-  const repoRoot = findRepoRoot();
+  const repoRoot = resolveRepoRoot();
   const outboundDir = path.join(repoRoot, DIRS.outbound);
   const inboundDir = path.join(repoRoot, DIRS.inbound);
   const resultsDir = path.join(repoRoot, DIRS.results);
