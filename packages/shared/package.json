@@ -1,0 +1,21 @@
+{
+  "name": "@barbican/shared",
+  "version": "0.0.0",
+  "private": true,
+  "description": "三域共享契约：摆渡协议 / 能力模块库 / 硬限制 / 三域常量",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "devDependencies": {
+    "typescript": "^5.5.4"
+  }
+}
