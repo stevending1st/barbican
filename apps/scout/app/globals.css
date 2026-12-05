@@ -1,0 +1,4 @@
+/* 全局最小样式：仅重置浏览器默认 body margin（antd v5 为 CSS-in-JS，无需额外 CSS）。 */
+body {
+  margin: 0;
+}
