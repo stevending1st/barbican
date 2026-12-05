@@ -1,0 +1,23 @@
+{
+  "name": "@barbican/barbican",
+  "version": "0.0.0",
+  "private": true,
+  "description": "域 3 瓮城——内网可信执行（QuickJS-WASM 沙箱 / 能力注入 / 出口审计与脱敏）",
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/index.js"
+  },
+  "dependencies": {
+    "@barbican/shared": "workspace:*",
+    "@jitl/quickjs-ng-wasmfile-release-sync": "0.32.0",
+    "@sebastianwessel/quickjs": "3.1.0",
+    "better-sqlite3": "^13"
+  },
+  "devDependencies": {
+    "@types/node": "^22",
+    "tsx": "^4",
+    "typescript": "^5.5.4"
+  }
+}
