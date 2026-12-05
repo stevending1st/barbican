@@ -61,4 +61,10 @@ export const ENV_KEYS = {
   gatePublicKeyPath: 'GATE_PUBLIC_KEY_PATH',
   /** 域 3 SQLite 数据库文件路径（只读连接目标；未设置时默认仓库根 demo.db）。 */
   barbicanDbPath: 'BARBICAN_DB_PATH',
+  /** 域 1 LLM 接入（FR-103）：provider 选择（mock 默认 / openai 兼容端点），均经环境变量注入。 */
+  llmProvider: 'LLM_PROVIDER',
+  llmApiKey: 'LLM_API_KEY',
+  llmModel: 'LLM_MODEL',
+  /** 可选：OpenAI 兼容端点 base URL（未设置默认 OpenAI 官方）。 */
+  llmBaseUrl: 'LLM_BASE_URL',
 } as const;
