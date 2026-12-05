@@ -1,0 +1,9 @@
+packages:
+  - 'apps/*'
+  - 'packages/*'
+
+# pnpm 11+ 用 allowBuilds 白名单（onlyBuiltDependencies 已移除），strictDepBuilds 默认硬错误。
+# better-sqlite3：需安装脚本获取/编译原生二进制；esbuild：tsx 的运行依赖。
+allowBuilds:
+  better-sqlite3: true
+  esbuild: true

@@ -1,0 +1,17 @@
+{
+  "name": "barbican",
+  "version": "0.0.0",
+  "private": true,
+  "description": "瓮城（Barbican）——让 AI 的代码进得来，让企业的数据出不去：三域隔离架构（黑客松）",
+  "packageManager": "pnpm@12.3.4",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "pnpm --filter @barbican/shared build && pnpm -r build",
+    "gen-keys": "node scripts/gen-keys.mjs",
+    "dev:scout": "pnpm --filter @barbican/scout dev",
+    "dev:gate": "pnpm --filter @barbican/gate dev",
+    "dev:barbican": "pnpm --filter @barbican/barbican dev"
+  }
+}
