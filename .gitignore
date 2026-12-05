@@ -1,0 +1,36 @@
+# 依赖
+node_modules/
+
+# 构建产物
+.next/
+out/
+dist/
+build/
+*.tsbuildinfo
+
+# 摆渡目录（PRD: tmp/outbound / tmp/inbound / tmp/results）
+tmp/
+
+# 密钥与环境变量（Ed25519 私钥等）——绝不入库
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# 数据库（demo.db 及 SQLite 运行时文件）
+*.db
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+
+# 日志与覆盖率
+logs/
+*.log
+coverage/
+
+# 系统文件
+.DS_Store
+Thumbs.db
+desktop.ini
