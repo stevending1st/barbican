@@ -14,6 +14,9 @@ export type PipelineResult =
 
 const MAX_QUESTION_LENGTH = 2000;
 
+/** 终端日志（PRD 6.2 三屏演示：左屏展示生成代码与拦截过程；[斥候] 前缀对齐 [城门]/[瓮城]）。 */
+const log = (...args: unknown[]) => console.log('[斥候]', ...args);
+
 export async function runPipeline(rawQuestion: string): Promise<PipelineResult> {
   // 边界校验（系统边界：不可信外部输入）。
   const question = rawQuestion.trim();
@@ -32,11 +35,14 @@ export async function runPipeline(rawQuestion: string): Promise<PipelineResult> 
         question,
       );
     } catch (err) {
-      return { ok: false, stage: 'llm', reason: err instanceof Error ? err.message : String(err) };
+      const reason = err instanceof Error ? err.message : String(err);
+      log(`LLM 生成失败：${reason}`);
+      return { ok: false, stage: 'llm', reason };
     }
 
     const code = stripFences(raw);
     if (!code) {
+      log(`第 ${attempt} 次：LLM 返回空代码${attempt === 1 ? '，携原因重试' : ''}`);
       lastFailure = { stage: 'llm', reason: 'LLM 返回空代码' };
       continue;
     }
@@ -45,11 +51,18 @@ export async function runPipeline(rawQuestion: string): Promise<PipelineResult> 
     if (review.ok) {
       try {
         const { taskId } = signAndDeliver(code);
+        log(`生成代码已通过审查，签名投递（taskId: ${taskId}）：`);
+        console.log(code); // PRD 6.2 场景 1：外网终端打印生成代码
         return { ok: true, taskId };
       } catch (err) {
-        return { ok: false, stage: 'sign', reason: err instanceof Error ? err.message : String(err) };
+        const reason = err instanceof Error ? err.message : String(err);
+        log(`签名与投递失败：${reason}`);
+        return { ok: false, stage: 'sign', reason };
       }
     }
+    // PRD 6.2 场景 2：外网终端打印被拦截代码与原因（含重试轮次，演示戏剧点）。
+    log(`静态审查拦截（第 ${attempt} 次）：${review.reason}`);
+    console.log(code);
     lastFailure = { stage: 'ast', reason: review.reason, code };
   }
 
