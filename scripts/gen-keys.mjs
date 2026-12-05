@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const repoRoot = resolve(dirname(fileURLToPath(import.meta.url), '..'));
+const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const keysDir = join(repoRoot, 'keys');
 const names = ['scout-private.pem', 'gate-public.pem'];
 
