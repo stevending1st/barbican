@@ -12,12 +12,12 @@
     "@barbican/shared": "workspace:*",
     "next": "^15",
     "react": "^19",
-    "react-dom": "^19"
+    "react-dom": "^19",
+    "typescript": "^5.5.4"
   },
   "devDependencies": {
     "@types/node": "^22",
     "@types/react": "^19",
-    "@types/react-dom": "^19",
-    "typescript": "^5.5.4"
+    "@types/react-dom": "^19"
   }
 }

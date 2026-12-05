@@ -173,6 +173,9 @@ importers:
       react-dom:
         specifier: ^19
         version: 19.3.1(react@19.3.1)
+      typescript:
+        specifier: ^5.5.4
+        version: 5.9.3
     devDependencies:
       '@types/node':
         specifier: ^22
@@ -183,9 +186,6 @@ importers:
       '@types/react-dom':
         specifier: ^19
         version: 19.3.0(@types/react@19.3.3)
-      typescript:
-        specifier: ^5.5.4
-        version: 5.9.3
 
   packages/shared:
     devDependencies:
