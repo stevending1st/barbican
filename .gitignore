@@ -17,6 +17,7 @@ tmp/
 !.env.example
 *.pem
 *.key
+keys/
 
 # 数据库（demo.db 及 SQLite 运行时文件）
 *.db
