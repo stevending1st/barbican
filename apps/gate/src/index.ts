@@ -1,12 +1,168 @@
-// 城门骨架（域 2 · 中立仲裁）：常驻进程占位，启动即退出（冒烟用）。
-// M3 落地：目录监听（FR-201）+ 物理断连模拟（FR-202）+ 三重校验（FR-203）+ 单向摆渡（FR-204）+ 彩色日志（FR-205）。
-// 注意：摆渡路径解析（进程 cwd 与仓库根对齐）在 M3 统一设计，骨架不做文件系统操作。
-import { DIRS, ENV_KEYS, LIMITS } from '@barbican/shared';
+/** 城门常驻 worker（域 2 · 中立仲裁）：监听 tmp/outbound → 摆渡延迟 → 三重校验 → 单向摆渡。
+ *  M3 范围：FR-201~205。任务文件由域 1 斥候（M4）写入，本进程只认 .task.ts + .sig 配对。
+ *  摆渡单向不可逆：renameSync 移动 .task.ts 至 inbound，.sig 同步删除（FR-204）；
+ *  任一校验失败即删除文件、绝不移摆（fail-closed）。
+ *  .sig 契约：64 字节 Ed25519 签名的小写 hex（128 字符），M3 验签 / M4 签名共同遵守。 */
+import { mkdirSync, readFileSync, existsSync, renameSync, unlinkSync, statSync } from 'node:fs';
+import path from 'node:path';
+import { createPublicKey, verify, type KeyObject } from 'node:crypto';
+import chokidar from 'chokidar';
+import { DIRS, ENV_KEYS, LIMITS, sigFileName } from '@barbican/shared';
+import { resolveRepoRoot } from '@barbican/shared/node';
 
-console.log('[城门] 骨架就绪 —— 域 2（网闸模拟服务）');
-console.log(`[城门] 摆渡通道: ${DIRS.outbound} → ${DIRS.inbound}`);
-console.log(`[城门] 验签公钥: 环境变量 ${ENV_KEYS.gatePublicKeyPath}`);
-console.log(
-  `[城门] 投递体积上限: ${LIMITS.maxTaskBytes} 字节 · 摆渡延迟: ${LIMITS.ferryDelayMs}ms`,
-);
-console.log('[城门] TODO(M3): chokidar watch → 体积/签名/控制字符三重校验 → renameSync 单向摆渡');
+// ---- 彩色日志（FR-205）：拦截红 / 成功绿 / 过程黄；TTY 与 NO_COLOR 感知 ----
+const useColor = Boolean(process.stdout.isTTY) && !process.env.NO_COLOR;
+const paint = {
+  red: (s: string) => (useColor ? `\x1b[31m${s}\x1b[0m` : s),
+  green: (s: string) => (useColor ? `\x1b[32m${s}\x1b[0m` : s),
+  yellow: (s: string) => (useColor ? `\x1b[33m${s}\x1b[0m` : s),
+};
+/** [HH:mm:ss.SSS] 本地时间（演示可读性优先，以 PRD 格式行为准）。 */
+const ts = (): string => {
+  const d = new Date();
+  const p = (n: number, w = 2) => String(n).padStart(w, '0');
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}.${p(d.getMilliseconds(), 3)}`;
+};
+const log = (color: (s: string) => string, msg: string, icon?: string): void => {
+  console.log(color(`[${ts()}] [城门] ${icon ? `${icon} ` : ''}${msg}`));
+};
+
+const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+const removeIfExists = (p: string): void => {
+  try {
+    unlinkSync(p);
+  } catch {
+    /* 不存在或已删除 */
+  }
+};
+
+/** .sig 配对等待：M4 斥候可能先写 .task.ts 后写 .sig；等待超时仍缺席按签名校验失败处理（fail-closed）。 */
+const SIG_WAIT_MS = 500;
+const waitSig = async (sigPath: string, timeoutMs: number): Promise<string | null> => {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (existsSync(sigPath)) {
+      try {
+        return readFileSync(sigPath, 'utf8').trim();
+      } catch {
+        /* 瞬时不可读，继续等待 */
+      }
+    }
+    if (Date.now() >= deadline) return null;
+    await delay(50);
+  }
+};
+
+// 控制字符：\x00-\x1f 排除 \t\n\r（FR-203）。
+const CONTROL_CHAR_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f]/;
+
+async function main(): Promise<void> {
+  const repoRoot = resolveRepoRoot();
+  const outboundDir = path.join(repoRoot, DIRS.outbound);
+  const inboundDir = path.join(repoRoot, DIRS.inbound);
+  // FR-201：启动自动创建 inbound；outbound 一并创建便于独立运行（超出 PRD，注明）。
+  mkdirSync(outboundDir, { recursive: true });
+  mkdirSync(inboundDir, { recursive: true });
+
+  // FR-203 验签公钥：SPKI PEM，路径经环境变量注入（与斥候私钥同属一对密钥，FR-105）。
+  const pubKeyPath = process.env[ENV_KEYS.gatePublicKeyPath];
+  if (!pubKeyPath) {
+    console.error(`[城门] 缺少环境变量 ${ENV_KEYS.gatePublicKeyPath}（指向城门公钥 SPKI PEM 文件）`);
+    console.error('[城门] 可先运行: pnpm gen-keys（生成 keys/gate-public.pem）');
+    process.exit(1);
+  }
+  if (!existsSync(pubKeyPath)) {
+    console.error(`[城门] 公钥文件不存在: ${pubKeyPath}`);
+    process.exit(1);
+  }
+  const publicKey = (() => {
+    try {
+      return createPublicKey(readFileSync(pubKeyPath));
+    } catch (err) {
+      console.error(`[城门] 公钥不可读: ${pubKeyPath}`, err);
+      process.exit(1);
+    }
+  })();
+
+  const verifySignature = (raw: Buffer, sigHex: string | null): boolean => {
+    if (sigHex === null || !/^[0-9a-f]{128}$/i.test(sigHex)) return false;
+    try {
+      return verify(null, raw, publicKey, Buffer.from(sigHex, 'hex'));
+    } catch {
+      return false;
+    }
+  };
+
+  const processDelivery = async (taskPath: string): Promise<void> => {
+    const base = path.basename(taskPath);
+    // FR-201：忽略 .sig 独立事件，避免重复处理（触发器仅 .task.ts）。
+    if (!base.endsWith('.task.ts')) return;
+    const taskId = base.slice(0, -'.task.ts'.length);
+    const sigPath = path.join(outboundDir, sigFileName(taskId));
+
+    log(paint.yellow, `捕获投递物 ${base}`, '📦');
+
+    // 等待 .sig 配对，随后模拟物理断连节奏（FR-202：延迟前后各一条日志）。
+    const sig = await waitSig(sigPath, SIG_WAIT_MS);
+    await delay(LIMITS.ferryDelayMs);
+    log(paint.yellow, '物理连接已断开', '🔌');
+
+    // FR-203 三重校验：体积 → 签名 → 内容；任一失败即删除文件、绝不移摆。
+    if (statSync(taskPath).size > LIMITS.maxTaskBytes) {
+      removeIfExists(taskPath);
+      removeIfExists(sigPath);
+      log(paint.red, '拦截: 超出体积上限', '🔴');
+      return;
+    }
+    const raw = readFileSync(taskPath);
+    if (!verifySignature(raw, sig)) {
+      removeIfExists(taskPath);
+      removeIfExists(sigPath);
+      log(paint.red, '拦截: 签名校验失败', '🔴');
+      return;
+    }
+    const text = raw.toString('utf8');
+    // 内容检查：非法 UTF-8（重编码不一致即含替换符，扩展项）或控制字符（PRD 原项）。
+    const badUtf8 = Buffer.compare(Buffer.from(text, 'utf8'), raw) !== 0;
+    if (badUtf8 || CONTROL_CHAR_RE.test(text)) {
+      removeIfExists(taskPath);
+      removeIfExists(sigPath);
+      log(paint.red, badUtf8 ? '拦截: 非法 UTF-8 内容' : '拦截: 含非法控制字符', '🔴');
+      return;
+    }
+
+    // FR-204 单向摆渡：renameSync 移动（非复制），外网副本销毁；.sig 同步删除。
+    renameSync(taskPath, path.join(inboundDir, base));
+    removeIfExists(sigPath);
+    log(paint.green, `摆渡完成 ${base} → tmp/inbound/`, '🟢');
+  };
+
+  log(paint.yellow, '城门就绪 —— 域 2（网闸模拟服务）');
+  log(paint.yellow, `摆渡通道: ${DIRS.outbound} → ${DIRS.inbound}`);
+  log(paint.yellow, `验签公钥: ${pubKeyPath}`);
+  log(paint.yellow, `体积上限: ${LIMITS.maxTaskBytes} 字节 · 摆渡延迟: ${LIMITS.ferryDelayMs}ms`);
+
+  // 串行处理队列：日志与摆渡顺序可控（与 barbican worker 同模式）。
+  let chain: Promise<void> = Promise.resolve();
+  const watcher = chokidar.watch(outboundDir, { ignoreInitial: true, depth: 0 });
+  watcher.on('add', (file) => {
+    chain = chain
+      .then(() => processDelivery(file))
+      .catch((err) => log(paint.red, `处理异常: ${err instanceof Error ? err.message : String(err)}`, '🔴'));
+  });
+  log(paint.yellow, `监听 outbound 投递: ${outboundDir}`);
+
+  const shutdown = () => {
+    void watcher.close().then(() => {
+      log(paint.yellow, '已退出');
+      process.exit(0);
+    });
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}
+
+main().catch((err) => {
+  console.error('[城门] 启动失败:', err);
+  process.exit(1);
+});
