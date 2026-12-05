@@ -15,10 +15,12 @@ export interface DeliveryResult {
 }
 
 function loadPrivateKey(): KeyObject {
-  const keyPath = process.env[ENV_KEYS.scoutPrivateKeyPath];
-  if (!keyPath) {
+  const rawKeyPath = process.env[ENV_KEYS.scoutPrivateKeyPath];
+  if (!rawKeyPath) {
     throw new Error(`缺少环境变量 ${ENV_KEYS.scoutPrivateKeyPath}（指向斥候私钥 PKCS#8 PEM 文件）`);
   }
+  // 相对路径按仓库根解析（pnpm --filter 会切换 cwd；与 resolveRepoRoot 设计一致）。
+  const keyPath = path.resolve(resolveRepoRoot(), rawKeyPath);
   if (!existsSync(keyPath)) {
     throw new Error(`私钥文件不存在: ${keyPath}`);
   }

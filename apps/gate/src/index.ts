@@ -65,12 +65,14 @@ async function main(): Promise<void> {
   mkdirSync(inboundDir, { recursive: true });
 
   // FR-203 验签公钥：SPKI PEM，路径经环境变量注入（与斥候私钥同属一对密钥，FR-105）。
-  const pubKeyPath = process.env[ENV_KEYS.gatePublicKeyPath];
-  if (!pubKeyPath) {
+  const rawKeyPath = process.env[ENV_KEYS.gatePublicKeyPath];
+  if (!rawKeyPath) {
     console.error(`[城门] 缺少环境变量 ${ENV_KEYS.gatePublicKeyPath}（指向城门公钥 SPKI PEM 文件）`);
     console.error('[城门] 可先运行: pnpm gen-keys（生成 keys/gate-public.pem）');
     process.exit(1);
   }
+  // 相对路径按仓库根解析（pnpm --filter 会切换 cwd；与 resolveRepoRoot 设计一致）。
+  const pubKeyPath = path.resolve(repoRoot, rawKeyPath);
   if (!existsSync(pubKeyPath)) {
     console.error(`[城门] 公钥文件不存在: ${pubKeyPath}`);
     process.exit(1);

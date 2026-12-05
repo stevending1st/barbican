@@ -27,8 +27,8 @@ async function main(): Promise<void> {
   // FR-201 / FR-306：确保摆渡通道与结果目录存在（barbican 独立运行时不依赖 gate 先启动）。
   for (const dir of [outboundDir, inboundDir, resultsDir]) mkdirSync(dir, { recursive: true });
 
-  // FR-302：数据库路径经环境变量注入；默认仓库根 demo.db（PRD 6.1 预置，pnpm seed-demo 生成）。
-  const dbPath = process.env[ENV_KEYS.barbicanDbPath] ?? path.join(repoRoot, 'demo.db');
+  // FR-302：数据库路径经环境变量注入（相对路径按仓库根解析）；默认仓库根 demo.db（PRD 6.1 预置，pnpm seed-demo 生成）。
+  const dbPath = path.resolve(repoRoot, process.env[ENV_KEYS.barbicanDbPath] ?? 'demo.db');
   if (!existsSync(dbPath)) {
     console.error(`[瓮城] 数据库不存在: ${dbPath}`);
     console.error(`[瓮城] 请先运行: pnpm seed-demo（或设置 ${ENV_KEYS.barbicanDbPath} 指向既有库）`);
