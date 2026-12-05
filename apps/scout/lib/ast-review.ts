@@ -33,12 +33,12 @@ export function reviewCode(code: string): ReviewResult {
 
     // 1) 危险标识符（成员访问 obj.process 中的 process 同为 Identifier，一并命中）。
     if (ts.isIdentifier(node) && BLOCKED_IDENTIFIERS.has(node.text)) {
-      reason = `静态审查拦截：出现危险标识符 '${node.text}'`;
+      reason = `出现危险标识符 '${node.text}'`;
       return;
     }
     // 2) 动态 import('...')。
     if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
-      reason = '静态审查拦截：禁止动态 import';
+      reason = '禁止动态 import';
       return;
     }
     // 3) 导入声明：仅放行 import { db } from '@barbican/cap'（形态严格匹配）。
@@ -55,13 +55,13 @@ export function reviewCode(code: string): ReviewResult {
         !bindings.elements[0].propertyName; // 拒绝 import { db as d } / { d as db } 别名
       const noDefault = !clause?.name; // 拒绝 default 导入
       if (!sourceOk || !namedOk || !noDefault) {
-        reason = `静态审查拦截：仅允许 import { db } from '${CAP_MODULE}'`;
+        reason = `仅允许 import { db } from '${CAP_MODULE}'`;
         return;
       }
     }
     // 4) 扩展：re-export（export ... from '...'）——与导入同质的能力面扩张，fail-closed。
     if (ts.isExportDeclaration(node) && node.moduleSpecifier) {
-      reason = '静态审查拦截：禁止 re-export（export ... from）';
+      reason = '禁止 re-export（export ... from）';
       return;
     }
 
