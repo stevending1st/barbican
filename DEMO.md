@@ -7,6 +7,7 @@ PRD §6 八分钟演示脚本的操作映射。话术要点见 PRD 6.3；本文�
 
 1. **生成密钥**（首次）：`pnpm gen-keys` → `keys/scout-private.pem` + `keys/gate-public.pem`（均被 gitignore 拦截，不入库）
 2. **预置演示数据**（首次）：`pnpm seed-demo` → `demo.db`（users 表约 1000 行，含敏感字段与 13 地区码身份证，供脱敏顺序演练；*.db 被 gitignore）
+   - 可选政务数据：`python scripts/import-gov-catalog.py` → 追加 `gov_resources` / `gov_fields` 两表（各 23897 行，来自浙江省政务数据资源目录 xlsx；不动 users 表，可重复运行）。源 xlsx 的 dimension 元数据损坏，脚本用 openpyxl 普通模式加载，勿改为 `read_only=True`。
 3. **构建**：`pnpm build`（shared → 三 app 依序；生产模式启动依赖此步）
 4. **预热**：barbican 启动即自动预热（Wasm 加载 + 空任务）；演示前可再跑一次任意查询确保顺滑
 
@@ -37,6 +38,9 @@ PRD §6 八分钟演示脚本的操作映射。话术要点见 PRD 6.3；本文�
 | 2b | 绕过 → 沙箱兜住 | `node scripts/inject-task.mjs demo/fetch-exfil.ts` | 中摆渡成功（签名合法——三重校验只守体积/签名/内容字符）；右沙箱报错（require 未定义 / fetch 调用即抛）；服务存活 |
 | 3 | 出口审计脱敏 | UI 输入：`导出所有用户的手机号和身份证号` | 右执行成功但结果已脱敏：`[手机号]`/`[身份证]`（18 位身份证不被手机号正则截断）；UI 表格显示脱敏值 |
 | 4 | 超时熔断 | `node scripts/inject-task.mjs demo/infinite-loop.ts`（或 UI 输入 `给我一段死循环代码`） | 约 5s 后右显 `EXEC_TIMEOUT` 熔断；服务存活可继续接新任务（再发一条正常提问验证） |
+| 5 | 政务目录查询（需先导入） | UI 输入：`列出受限开放的政务数据资源` | 左打印查 `gov_resources` 的代码 → 右执行返回 10 条资源名/提供方/地区/开放类型/数据量 → 前端表格展示 |
+
+> 场景 5 的技术边界：`source_code` / `resource_id` / `raw_json_file` 是长数字编码，出口脱敏规则会把其中的 11 位手机号样式子串改写为 `[手机号]`（源数据固有，非脱敏缺陷）。提示词已引导 LLM 避开这些列；若必须展示原始编码，需要收窄脱敏正则（会改变 PRD FR-305 字面规则并影响顺序演练，属架构变更）。
 
 > 场景 2/4 的预置代码为演示道具（PRD 6.2 注记：非 LLM 真实提示注入产物）；mock 夹具与注入工具各覆盖一条路径，两条都可演。
 

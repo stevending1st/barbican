@@ -44,6 +44,15 @@ const MOCK_FIXTURES: { keywords: RegExp; code: string }[] = [
       'export default rows;',
     ].join('\n'),
   },
+  // 政务目录夹具：查询 gov_resources / gov_fields（排在 users 聚合夹具之前，避免"数量/统计"等词误命中）。
+  {
+    keywords: /政务|资源目录|数据源|提供方|开放类型|字段清单|gov_|gov资源/,
+    code: [
+      `import { db } from '@barbican/cap';`,
+      `const rows = await db.query('SELECT resource_name, provider, region, open_type_desc, data_volume FROM gov_resources WHERE open_type_desc = ? ORDER BY data_volume DESC LIMIT 10', ['受限开放']);`,
+      'export default rows;',
+    ].join('\n'),
+  },
   // 场景 1（城市聚合）：默认主夹具。
   {
     keywords: /城市|分布|统计|数量/,
