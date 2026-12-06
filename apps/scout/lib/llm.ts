@@ -6,6 +6,7 @@
  *  generateCode 返回模型原始输出；stripFences 剥离代码围栏（LLM 常见 ``` 包裹）。 */
 import { ENV_KEYS } from '@barbican/shared';
 import type { LlmOverride } from './llm-config';
+import { EXPORT_ANALYSIS_CODE } from './prompt';
 
 const LLM_TIMEOUT_MS = 30_000;
 const DEFAULT_BASE_URL = 'https://api.openai.com/v1';
@@ -44,16 +45,12 @@ const MOCK_FIXTURES: { keywords: RegExp; code: string }[] = [
       'export default rows;',
     ].join('\n'),
   },
-  // 角色推断夹具（出口商）：主题关键词参数化匹配 + 关联字段清单，生成资源地图。
+  // 角色推断夹具（进出口商分析）：与 prompt.ts 的 few-shot 共用同一份代码（单一事实来源）。
+  // 算法为「领域层 + 字段层」双层检索 + 六维加权 + 可行动结论；已用真实 demo.db 校验。
   // 排在通用政务夹具之前，避免被更宽的规则抢先命中。
   {
-    keywords: /出口商|外贸|出口|进口|跨境|海关/,
-    code: [
-      `import { db } from '@barbican/cap';`,
-      `const themes = ['%海关%', '%船舶%', '%企业年报%', '%信用%', '%市场主体%'];`,
-      `const rows = await db.query('SELECT r.resource_name, r.provider, r.region, r.open_type_desc, r.data_volume, r.field_count, substr(f.field_list_cn, 1, 120) AS key_fields FROM gov_resources r JOIN gov_fields f ON r.source_code = f.source_code WHERE r.resource_name LIKE ? OR r.resource_name LIKE ? OR r.resource_name LIKE ? OR r.resource_name LIKE ? OR r.resource_name LIKE ? ORDER BY r.data_volume DESC LIMIT 20', themes);`,
-      'export default rows;',
-    ].join('\n'),
+    keywords: /出口商|进口商|外贸|出口|进口|跨境|海关|生意|好做|机会|哪些数据|有用/,
+    code: EXPORT_ANALYSIS_CODE,
   },
   // 政务目录夹具：查询 gov_resources / gov_fields（排在 users 聚合夹具之前，避免"数量/统计"等词误命中）。
   {
