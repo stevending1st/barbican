@@ -17,7 +17,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { resolveRepoRoot } from '@barbican/shared/node';
-import type { TaskOutcome } from '@barbican/shared';
+import type { AlgorithmSpec, IntentSpec, TaskOutcome } from '@barbican/shared';
 
 const DB_RELATIVE_PATH = path.join('data', 'sessions.db');
 const MAX_CODE_BYTES = 64 * 1024; // 与城门投递上限同量级，防止异常代码撑爆库
@@ -41,6 +41,10 @@ CREATE TABLE IF NOT EXISTS chat_records (
   code_source TEXT NOT NULL DEFAULT 'llm',
   status TEXT NOT NULL DEFAULT 'pending',
   outcome_json TEXT,
+  -- FR-601/603：这一轮实际采用的意图规格与算法规格。留档的意义在于事后能回答
+  -- 「当时按什么理解执行的」——模型现在怎么理解不重要，当时怎么理解才重要。
+  intent_json TEXT,
+  spec_json TEXT,
   row_count INTEGER,
   error_domain TEXT,
   error_code TEXT,
@@ -56,12 +60,21 @@ CREATE INDEX IF NOT EXISTS idx_chat_created ON chat_records (created_ms DESC);
  *  否则历史列表里会散出一堆单轮对话，反而比改造前更难读。同一批迁移重复执行安全。 */
 function migrate(db: Database.Database): void {
   const cols = db.prepare('PRAGMA table_info(chat_records)').all() as { name: string }[];
-  const hasColumn = cols.some((c) => c.name === 'conversation_id');
-  if (!hasColumn) {
+  const has = (name: string): boolean => cols.some((c) => c.name === name);
+
+  if (!has('conversation_id')) {
     db.exec('ALTER TABLE chat_records ADD COLUMN conversation_id TEXT');
     log('已迁移：chat_records 增加 conversation_id 列');
   }
   db.exec('CREATE INDEX IF NOT EXISTS idx_chat_conversation ON chat_records (conversation_id, created_ms)');
+
+  // v3：意图与算法规格。缺列时写入会静默失败（no such column），所以必须显式补。
+  for (const col of ['intent_json', 'spec_json']) {
+    if (!has(col)) {
+      db.exec(`ALTER TABLE chat_records ADD COLUMN ${col} TEXT`);
+      log(`已迁移：chat_records 增加 ${col} 列`);
+    }
+  }
 
   const orphan = db
     .prepare('SELECT COUNT(*) AS c, MIN(created_ms) AS first_ms FROM chat_records WHERE conversation_id IS NULL')
@@ -99,6 +112,10 @@ export interface ChatRecordSummary {
 export interface ChatRecordDetail extends ChatRecordSummary {
   code: string;
   outcome: TaskOutcome | null;
+  /** 当时采用的意图规格（段1）。老记录为 null。 */
+  intent: IntentSpec | null;
+  /** 当时采用的算法规格（段3）。老记录为 null。 */
+  spec: AlgorithmSpec | null;
 }
 
 /** 会话摘要：一次「新建对话」= 一条，列表页按最后活跃时间倒序。 */
@@ -131,7 +148,7 @@ export function isConversationId(value: unknown): value is string {
 /** 单例：dev 热重载会重复求值模块，用 globalThis 挂载避免反复打开同一文件。
  *  注意：持有者跨热重载存活，所以「结构版本」也要挂在它上面——否则本模块升级后
  *  连接仍是旧结构，migrate 永远不会补列（表现为写入静默失败：no such column）。 */
-const SCHEMA_VERSION = 2; // 2 = 引入 conversations 会话分组
+const SCHEMA_VERSION = 3; // 2 = 会话分组；3 = 意图与算法规格留档
 
 type DbHolder = { db: Database.Database | null; broken: boolean; version: number };
 const holder: DbHolder = ((globalThis as unknown as { __chatDb?: DbHolder }).__chatDb ??= {
@@ -220,14 +237,29 @@ export function ensureConversation(question: string, conversationId?: string | n
   return createConversation(question);
 }
 
+/** 结构化 IR 序列化：超限置 null 而不是截断——半截 JSON 解析不出来，反而更误导。 */
+function safeJson(value: unknown, maxBytes = 32 * 1024): string | null {
+  if (!value) return null;
+  try {
+    const s = JSON.stringify(value);
+    return Buffer.byteLength(s, 'utf8') > maxBytes ? null : s;
+  } catch {
+    return null;
+  }
+}
+
 /** 投递成功后落一条 pending 记录（同一 taskId 重复调用安全）。
- *  conversationId 为空时该轮不计入任何会话（属于异常路径，不阻断记录本身）。 */
+ *  conversationId 为空时该轮不计入任何会话（属于异常路径，不阻断记录本身）。
+ *  intent/spec 是这一轮实际生效的段1、段3 产物：没有它们，历史回放只剩一段代码，
+ *  事后无从判断「当时是按什么理解执行的」。 */
 export function recordAsk(input: {
   taskId: string;
   question: string;
   code: string;
   source: CodeSource;
   conversationId?: string | null;
+  intent?: IntentSpec | null;
+  spec?: AlgorithmSpec | null;
 }): void {
   const db = getDb();
   if (!db) return;
@@ -235,10 +267,20 @@ export function recordAsk(input: {
     const now = Date.now();
     const code = input.code.length > MAX_CODE_BYTES ? input.code.slice(0, MAX_CODE_BYTES) : input.code;
     db.prepare(
-      `INSERT INTO chat_records (task_id, conversation_id, question, code, code_source, status, created_ms, created_at)
-       VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)
+      `INSERT INTO chat_records (task_id, conversation_id, question, code, code_source, status, intent_json, spec_json, created_ms, created_at)
+       VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)
        ON CONFLICT(task_id) DO NOTHING`,
-    ).run(input.taskId, input.conversationId ?? null, input.question, code, input.source, now, new Date(now).toISOString());
+    ).run(
+      input.taskId,
+      input.conversationId ?? null,
+      input.question,
+      code,
+      input.source,
+      safeJson(input.intent),
+      safeJson(input.spec),
+      now,
+      new Date(now).toISOString(),
+    );
     if (input.conversationId) {
       db.prepare('UPDATE conversations SET updated_ms = ? WHERE id = ?').run(now, input.conversationId);
     }
@@ -283,6 +325,8 @@ type RawRow = {
   code_source: CodeSource;
   status: RecordStatus;
   outcome_json: string | null;
+  intent_json?: string | null;
+  spec_json?: string | null;
   row_count: number | null;
   error_domain: string | null;
   error_code: string | null;
@@ -324,18 +368,34 @@ export function listRecords(limit = 50): ChatRecordSummary[] {
   }
 }
 
+const parseJson = <T>(s: string | null | undefined): T | null => {
+  if (!s) return null;
+  try {
+    return JSON.parse(s) as T;
+  } catch {
+    return null;
+  }
+};
+
+/** 行 → 详情。getRecord 与 getConversation 共用，避免两处各解析一遍 JSON
+ *  （历史教训：加字段时只改了一处，另一处静默少字段）。 */
+function toDetail(r: RawRow): ChatRecordDetail {
+  return {
+    ...toSummary(r),
+    code: r.code,
+    outcome: parseJson<TaskOutcome>(r.outcome_json),
+    intent: parseJson<IntentSpec>(r.intent_json),
+    spec: parseJson<AlgorithmSpec>(r.spec_json),
+  };
+}
+
 /** 单条详情：含代码与执行结果，供界面回放。 */
 export function getRecord(taskId: string): ChatRecordDetail | null {
   const db = getDb();
   if (!db) return null;
   try {
     const r = db.prepare('SELECT * FROM chat_records WHERE task_id = ?').get(taskId) as RawRow | undefined;
-    if (!r) return null;
-    return {
-      ...toSummary(r),
-      code: r.code,
-      outcome: r.outcome_json ? (JSON.parse(r.outcome_json) as TaskOutcome) : null,
-    };
+    return r ? toDetail(r) : null;
   } catch (err) {
     log(`详情读取失败（taskId=${taskId}）：${err instanceof Error ? err.message : String(err)}`);
     return null;
@@ -404,11 +464,7 @@ export function getConversation(id: string, maxTurns = 100): ConversationDetail 
       id: conv.id,
       title: conv.title,
       createdAt: conv.created_at,
-      records: rows.map((r) => ({
-        ...toSummary(r),
-        code: r.code,
-        outcome: r.outcome_json ? (JSON.parse(r.outcome_json) as TaskOutcome) : null,
-      })),
+      records: rows.map(toDetail),
     };
   } catch (err) {
     log(`会话详情读取失败（id=${id}）：${err instanceof Error ? err.message : String(err)}`);

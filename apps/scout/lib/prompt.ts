@@ -122,8 +122,10 @@ const FEW_SHOT = [
  *  单一事实来源——改算法只改这里，不要在两处各写一份。 */
 export const EXPORT_ANALYSIS_CODE = FEW_SHOT[1].code;
 
-/** user 提示词：问题 + Schema（仅结构无数据行）+ few-shot + 输出要求。 */
-export function buildUserPrompt(question: string): string {
+/** user 提示词：问题 + Schema（仅结构无数据行）+ few-shot + 输出要求。
+ *  specBlock（FR-603）：段 3 已确认的算法规格。给了就必须逐条翻译，不许增加逻辑——
+ *  位置刻意放在 few-shot 之后、问题之前：示例教「怎么写」，规格定「写什么」。 */
+export function buildUserPrompt(question: string, specBlock?: string): string {
   const examples = FEW_SHOT.map(
     (ex, i) => `示例 ${i + 1}\n问题：${ex.question}\n代码：\n${ex.code}`,
   ).join('\n\n');
@@ -140,14 +142,15 @@ export function buildUserPrompt(question: string): string {
     '',
     examples,
     '',
+    ...(specBlock ? [specBlock, ''] : []),
     `用户问题：${question}`,
     '请生成对应的 ESM 模块代码（遵守全部系统约束，只输出代码）：',
   ].join('\n');
 }
 
 /** 重试提示词：携带静态审查失败原因要求 LLM 重新生成（PRD 风险表缓解措施）。 */
-export function buildRetryPrompt(question: string, lastReason: string): string {
-  return `${buildUserPrompt(question)}
+export function buildRetryPrompt(question: string, lastReason: string, specBlock?: string): string {
+  return `${buildUserPrompt(question, specBlock)}
 
 注意：上一次生成的代码被静态审查拦截：${lastReason}
 请严格遵守全部约束重新生成（修正上述问题，只输出代码）：`;

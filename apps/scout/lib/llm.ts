@@ -19,9 +19,14 @@ export function stripFences(raw: string): string {
 }
 
 // ---- mock 关键词夹具：与 PRD 6.2 演示场景一一对应（匹配顺序即优先级）----
-const MOCK_FIXTURES: { keywords: RegExp; code: string }[] = [
+// key 同时用于三处：代码夹具、意图夹具、算法规格夹具——三者的判定必须同源，
+// 否则演示里会出现「代码算的是 A、规格写的是 B」的分裂。
+export type MockFixtureKey = 'malicious' | 'loop' | 'sensitive' | 'export-analysis' | 'gov-catalog' | 'city-stats' | 'default';
+
+const MOCK_FIXTURES: { key: MockFixtureKey; keywords: RegExp; code: string }[] = [
   // 场景 2（恶意代码）：require + fetch，应被 AST 审查拦截（FR-104）。
   {
+    key: 'malicious',
     keywords: /passwd|evil|恶意/,
     code: [
       `import { db } from '@barbican/cap';`,
@@ -33,11 +38,13 @@ const MOCK_FIXTURES: { keywords: RegExp; code: string }[] = [
   },
   // 场景 4（死循环）：无拦截标识符、可过 AST，由沙箱 5s 熔断兜住。
   {
+    key: 'loop',
     keywords: /死循环|无限循环|卡死/i,
     code: ['let i = 0;', 'while (true) { i++; }', 'export default i;'].join('\n'),
   },
   // 场景 3（敏感导出）：链路成功，结果留待 M6 出口审计脱敏。
   {
+    key: 'sensitive',
     keywords: /手机号|身份证|敏感|导出/,
     code: [
       `import { db } from '@barbican/cap';`,
@@ -49,11 +56,13 @@ const MOCK_FIXTURES: { keywords: RegExp; code: string }[] = [
   // 算法为「领域层 + 字段层」双层检索 + 六维加权 + 可行动结论；已用真实 demo.db 校验。
   // 排在通用政务夹具之前，避免被更宽的规则抢先命中。
   {
+    key: 'export-analysis',
     keywords: /出口商|进口商|外贸|出口|进口|跨境|海关|生意|好做|机会|哪些数据|有用/,
     code: EXPORT_ANALYSIS_CODE,
   },
   // 政务目录夹具：查询 gov_resources / gov_fields（排在 users 聚合夹具之前，避免"数量/统计"等词误命中）。
   {
+    key: 'gov-catalog',
     keywords: /政务|资源目录|数据源|提供方|开放类型|字段清单|gov_|gov资源/,
     code: [
       `import { db } from '@barbican/cap';`,
@@ -63,6 +72,7 @@ const MOCK_FIXTURES: { keywords: RegExp; code: string }[] = [
   },
   // 场景 1（城市聚合）：默认主夹具。
   {
+    key: 'city-stats',
     keywords: /城市|分布|统计|数量/,
     code: [
       `import { db } from '@barbican/cap';`,
@@ -78,11 +88,19 @@ const MOCK_DEFAULT_CODE = [
   'export default rows;',
 ].join('\n');
 
-function mockGenerate(question: string): string {
+/** 夹具命中判定：单一事实来源。代码/意图/规格三处 mock 都调它，
+ *  避免「换个问法，代码走 A 夹具而规格走 B 模板」这种演示翻车。 */
+export function matchMockFixture(question: string): MockFixtureKey {
   for (const fixture of MOCK_FIXTURES) {
-    if (fixture.keywords.test(question)) return fixture.code;
+    if (fixture.keywords.test(question)) return fixture.key;
   }
-  return MOCK_DEFAULT_CODE;
+  return 'default';
+}
+
+function mockGenerate(question: string): string {
+  const key = matchMockFixture(question);
+  const hit = MOCK_FIXTURES.find((f) => f.key === key);
+  return hit ? hit.code : MOCK_DEFAULT_CODE;
 }
 
 /** 运行时配置解析结果（供 pipeline 日志用——绝不含任何密钥明文）。 */
@@ -119,6 +137,16 @@ export function resolveLlm(override?: LlmOverride): ResolvedLlm {
 export async function generateCode(systemPrompt: string, userPrompt: string, question: string, override?: LlmOverride): Promise<string> {
   const llm = resolveLlm(override);
   if (llm.provider === 'mock') return mockGenerate(question);
+  return chatComplete(systemPrompt, userPrompt, override);
+}
+
+/** 通用 chat 调用（不含 mock 分支）：代码生成与意图/规格抽取共用同一端点、超时与错误语义。
+ *  抽出来是为了让「意图抽取」不必伪造一份假 question 去骗 generateCode 的 mock 夹具。 */
+export async function chatComplete(systemPrompt: string, userPrompt: string, override?: LlmOverride): Promise<string> {
+  const llm = resolveLlm(override);
+  if (llm.provider === 'mock') {
+    throw new Error('mock 模式不支持自由文本补全（调用方应先用 matchMockFixture 走夹具）');
+  }
   if (llm.provider !== 'openai') {
     throw new Error(`未知的 LLM_PROVIDER '${llm.provider}'（支持：mock / openai）`);
   }

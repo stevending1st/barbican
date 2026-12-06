@@ -8,6 +8,7 @@ import { runPipeline } from '@/lib/pipeline';
 import { resolveLlm } from '@/lib/llm';
 import { ensureConversation, isConversationId, recordAsk } from '@/lib/session-store';
 import type { LlmOverride } from '@/lib/llm-config';
+import type { ClarifyAnswer } from '@barbican/shared';
 
 /** 解析单字段：undefined→未设置；非字符串→非法；trim 后空串→视为未设置。 */
 function parseLlmField(src: Record<string, unknown>, field: string): { ok: true; value?: string } | { ok: false; reason: string } {
@@ -40,6 +41,31 @@ function parseLlmOverride(raw: unknown): { ok: true; override?: LlmOverride } | 
   return { ok: true, override: Object.keys(override).length > 0 ? override : undefined };
 }
 
+/** 澄清回答的边界校验（FR-601）：只接受已知字段名与字符串数组，形态不对就 400。
+ *  取值是否合法由 shared 层的 applyClarifyAnswers 判定——那层知道每个字段的合法域，
+ *  路由层重复一份枚举只会漂移。 */
+const CLARIFY_FIELDS = ['subjectKind', 'identityFactors', 'objective', 'outputForm', 'usage'] as const;
+
+function parseClarifyAnswers(raw: unknown): { ok: true; answers?: ClarifyAnswer[] } | { ok: false; reason: string } {
+  if (raw === undefined || raw === null) return { ok: true };
+  if (!Array.isArray(raw)) return { ok: false, reason: 'clarify 须为数组' };
+  if (raw.length > CLARIFY_FIELDS.length) return { ok: false, reason: 'clarify 条目过多' };
+  const answers: ClarifyAnswer[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') return { ok: false, reason: 'clarify 条目须为对象' };
+    const it = item as Record<string, unknown>;
+    const field = it.field;
+    if (typeof field !== 'string' || !(CLARIFY_FIELDS as readonly string[]).includes(field)) {
+      return { ok: false, reason: `clarify.field 非法：${String(field)}` };
+    }
+    if (!Array.isArray(it.values) || it.values.some((v) => typeof v !== 'string')) {
+      return { ok: false, reason: 'clarify.values 须为字符串数组' };
+    }
+    answers.push({ field: field as ClarifyAnswer['field'], values: (it.values as string[]).slice(0, 6) });
+  }
+  return { ok: true, answers: answers.length ? answers : undefined };
+}
+
 export async function POST(req: Request): Promise<Response> {
   // 边界校验：畸形 body / 字段类型错误 → 400。
   let body: unknown;
@@ -64,8 +90,12 @@ export async function POST(req: Request): Promise<Response> {
   if (!llmParsed.ok) {
     return Response.json({ ok: false, stage: 'request', reason: llmParsed.reason }, { status: 400 });
   }
-  const result = await runPipeline(question, llmParsed.override);
-  // 会话留痕：只记投递成功的轮次（被拦截/生成失败没有 taskId，无法与结果关联）。
+  const clarifyParsed = parseClarifyAnswers((parsedBody as { clarify?: unknown } | null)?.clarify);
+  if (!clarifyParsed.ok) {
+    return Response.json({ ok: false, stage: 'request', reason: clarifyParsed.reason }, { status: 400 });
+  }
+  const result = await runPipeline(question, llmParsed.override, { answers: clarifyParsed.answers });
+  // 会话留痕：只记投递成功的轮次（被拦截/未澄清/生成失败没有 taskId，无法与结果关联）。
   // 记录失败不影响响应——留痕是旁路，不是主链路。
   let activeConversationId: string | null = null;
   if (result.ok) {
@@ -77,6 +107,8 @@ export async function POST(req: Request): Promise<Response> {
       code: result.code,
       source: provider === 'mock' ? 'mock' : 'llm',
       conversationId: activeConversationId,
+      intent: result.intent,
+      spec: result.spec,
     });
   }
   // conversationId 回传前端：前端据此续写同一会话，不必自己生成 id。

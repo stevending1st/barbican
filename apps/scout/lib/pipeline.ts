@@ -1,17 +1,55 @@
-/** 生成管线编排：问题 → Prompt → LLM 生成 → 代码清洗 → AST 审查（失败携带原因重试 1 次）
- *  → 签名落盘 outbound。审查拦截时返回可读原因、绝不写盘（FR-104）；成功/拦截响应均携带 code 供前端代码面板展示；
- *  LLM 端点/配置类错误直接失败（非代码约定问题，重试无益）；重试机制对应 PRD 风险表。 */
+/** 生成管线编排（FR-601/603/104）：
+ *  问题 → 意图抽取（段1）→ 澄清闸（缺字段则反问、命中§1.4则拒绝）→ 算法规格（段3）
+ *  → Prompt → LLM 生成 → 代码清洗 → AST 审查（失败携带原因重试 1 次）→ 签名落盘 outbound。
+ *
+ *  为什么澄清闸在生成之前：一段没有任何意图约束的代码，事后无法判断它是否回答了用户的问题。
+ *  先定「问什么」，再定「怎么算」，最后才是「写代码」——顺序反了，审查就只剩语法检查。
+ *
+ *  审查拦截时返回可读原因、绝不写盘（FR-104）；成功/拦截响应均携带 code 供前端代码面板展示；
+ *  LLM 端点/配置类错误直接失败（非代码约定问题，重试无益）。
+ */
+import { randomUUID } from 'node:crypto';
+import {
+  applyClarifyAnswers,
+  assessIntent,
+  describeIntent,
+  renderSpecForPrompt,
+  toIntentSpec,
+  type AlgorithmSpec,
+  type ClarifyAnswer,
+  type ClarifyQuestion,
+  type IntentDraft,
+  type IntentSpec,
+} from '@barbican/shared';
 import { generateCode, stripFences, resolveLlm } from './llm';
 import type { LlmOverride } from './llm-config';
 import { SYSTEM_PROMPT, buildUserPrompt, buildRetryPrompt } from './prompt';
 import { reviewCode } from './ast-review';
 import { signAndDeliver } from './sign-deliver';
+import { extractIntent } from './intent';
+import { generateSpec } from './spec';
 
-export type PipelineStage = 'request' | 'llm' | 'ast' | 'sign';
+export type PipelineStage = 'request' | 'intent' | 'clarify' | 'compliance' | 'spec' | 'llm' | 'ast' | 'sign';
+
+/** 普通失败可用的阶段。把 clarify/compliance 排除在外，联合类型才能被正确收窄——
+ *  否则「未澄清」和「生成失败」在类型上长得一样，前端就得靠猜。 */
+export type FailureStage = Exclude<PipelineStage, 'clarify' | 'compliance'>;
+
+/** 澄清请求：界面据此渲染反问卡；draft 原样带回，让人看见「系统目前理解成了什么」。 */
+export interface ClarifyRequest {
+  draft: IntentDraft;
+  questions: ClarifyQuestion[];
+}
 
 export type PipelineResult =
-  | { ok: true; taskId: string; code: string }
-  | { ok: false; stage: PipelineStage; reason: string; code?: string };
+  /** intent/spec 为可选：/api/run 送的是用户手改的代码，没有经过段1、段3。
+   *  不硬塞一份「事后编的规格」——那会让规格失去「执行前已确认」的意义。 */
+  | { ok: true; taskId: string; code: string; intent?: IntentSpec; spec?: AlgorithmSpec }
+  /** 需求未澄清：不是错误，是流程的必经一段。前端要以问答卡呈现，而不是错误提示。 */
+  | { ok: false; stage: 'clarify'; reason: string; clarify: ClarifyRequest }
+  /** 命中 §1.4 能力边界：继续提问解决不了，必须改用途或放弃。 */
+  | { ok: false; stage: 'compliance'; reason: string; rule: string }
+  | { ok: false; stage: FailureStage; reason: string; code?: string };
 
 const MAX_QUESTION_LENGTH = 2000;
 
@@ -24,7 +62,16 @@ const PROVIDER_SOURCE_LABELS: Record<'ui' | 'env' | 'default', string> = {
   default: '默认',
 };
 
-export async function runPipeline(rawQuestion: string, override?: LlmOverride): Promise<PipelineResult> {
+export interface PipelineOptions {
+  /** 人在澄清卡上给出的回答（累计传入：第 2 轮要把第 1 轮的也带上）。 */
+  answers?: ClarifyAnswer[];
+}
+
+export async function runPipeline(
+  rawQuestion: string,
+  override?: LlmOverride,
+  options?: PipelineOptions,
+): Promise<PipelineResult> {
   // 边界校验（系统边界：不可信外部输入）。
   const question = rawQuestion.trim();
   if (!question) return { ok: false, stage: 'request', reason: '问题不能为空' };
@@ -37,13 +84,56 @@ export async function runPipeline(rawQuestion: string, override?: LlmOverride): 
   const modeDesc = llm.provider === 'mock' ? '关键词夹具' : llm.model ? `model=${llm.model}` : 'model 未配置';
   log(`本次生成配置：provider=${llm.provider}（${PROVIDER_SOURCE_LABELS[llm.providerSource]}） ${modeDesc}`);
 
-  let lastFailure: { stage: PipelineStage; reason: string; code?: string } | null = null;
+  // ---- 段 1：意图 ----
+  // 每轮都重新抽取、再叠加人的回答。不做「草稿回传」：客户端回传的 usage 无法证明是人确认的，
+  // 而 usage 是这条链路上唯一必须由人负责的字段。
+  const extraction = await extractIntent(question, override);
+  if (!extraction.ok) log(`意图抽取失败（降级为全部待澄清）：${extraction.reason}`);
+  let draft = extraction.draft;
+  if (options?.answers?.length) {
+    const applied = applyClarifyAnswers(draft, options.answers);
+    if (!applied.ok) return { ok: false, stage: 'intent', reason: applied.reason };
+    draft = applied.draft;
+  }
+
+  const assessment = assessIntent(draft);
+  if (assessment.rejection) {
+    log(`意图命中能力边界（${assessment.rejection.rule}），终止：${assessment.rejection.detail}`);
+    return { ok: false, stage: 'compliance', reason: assessment.rejection.detail, rule: assessment.rejection.rule };
+  }
+  if (!assessment.complete) {
+    log(`需求未澄清，反问 ${assessment.questions.length} 项：${assessment.questions.map((q) => q.field).join(', ')}`);
+    return {
+      ok: false,
+      stage: 'clarify',
+      reason: '需求尚未澄清，需先确认判断对象、结论形态与用途',
+      clarify: { draft, questions: assessment.questions },
+    };
+  }
+
+  const intent = toIntentSpec(draft, `intent-${randomUUID()}`);
+  log(`意图已澄清 · ${describeIntent(intent)}`);
+
+  // ---- 段 3：算法规格 ----
+  const specResult = await generateSpec(question, intent, `spec-${randomUUID()}`, override);
+  if (!specResult.ok || !specResult.spec) {
+    log(`算法规格生成失败：${specResult.reason ?? '未知原因'}`);
+    return { ok: false, stage: 'spec', reason: `算法规格生成失败：${specResult.reason ?? '未知原因'}` };
+  }
+  const spec = specResult.spec;
+  log(`算法规格已生成：${spec.steps.length} 步 / ${spec.rules.length} 条规则 / ${spec.caveats.length} 条边界声明`);
+  const specBlock = renderSpecForPrompt(spec);
+
+  // ---- 段 4：生成 + 审查（原逻辑保留，唯一差别是提示词里多了已确认的规格） ----
+  let lastFailure: { stage: FailureStage; reason: string; code?: string } | null = null;
   for (let attempt = 1; attempt <= 2; attempt++) {
     let raw: string;
     try {
       raw = await generateCode(
         SYSTEM_PROMPT,
-        attempt === 1 ? buildUserPrompt(question) : buildRetryPrompt(question, lastFailure?.reason ?? ''),
+        attempt === 1
+          ? buildUserPrompt(question, specBlock)
+          : buildRetryPrompt(question, lastFailure?.reason ?? '', specBlock),
         question,
         override,
       );
@@ -66,7 +156,7 @@ export async function runPipeline(rawQuestion: string, override?: LlmOverride): 
         const { taskId } = signAndDeliver(code);
         log(`生成代码已通过审查，签名投递（taskId: ${taskId}）：`);
         console.log(code); // PRD 6.2 场景 1：外网终端打印生成代码
-        return { ok: true, taskId, code }; // code 随响应回传：中间栏代码编辑器成功时也展示生成代码
+        return { ok: true, taskId, code, intent, spec };
       } catch (err) {
         const reason = err instanceof Error ? err.message : String(err);
         log(`签名与投递失败：${reason}`);
@@ -80,6 +170,7 @@ export async function runPipeline(rawQuestion: string, override?: LlmOverride): 
   }
 
   // 两次尝试均失败（循环出口必已置 lastFailure，?? 仅为类型收敛）。
-  const last = lastFailure ?? { stage: 'llm' as PipelineStage, reason: '生成失败' };
+  const last: { stage: FailureStage; reason: string; code?: string } =
+    lastFailure ?? { stage: 'llm', reason: '生成失败' };
   return { ok: false, stage: last.stage, reason: `${last.reason}（重试后仍未通过）`, code: last.code };
 }

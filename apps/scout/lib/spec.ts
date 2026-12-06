@@ -1,0 +1,214 @@
+/** 段 3 落地：意图 → 算法规格（FR-603）。
+ *
+ *  规格是「人审与法务审的那一层」，所以它的每一句都必须与即将生成的代码对得上。
+ *  mock 模板因此不是自由编的：每个夹具的 steps/outputSchema 就按该夹具代码**实际产出的列**
+ *  写（见 llm.ts 的 MOCK_FIXTURES），否则演示里会出现「规格写 A、代码算 B」的分裂——
+ *  那比没有规格更糟，因为审阅者会以为自己在审一个真实的东西。
+ *
+ *  真实模式下规格由模型产出，再经 shared 的 normalizeAlgorithmSpec 收口（caveats 为空即拒）。
+ *  已知边界：规格与代码的一致性目前只靠提示词约束，没有机械校验（无执行期列比对），
+ *  这一点写在 PRD 的风险表里，不在这里假装已经解决。
+ */
+import {
+  normalizeAlgorithmSpec,
+  renderSpecForPrompt,
+  USAGE_SCOPE_LABELS,
+  type AlgorithmSpec,
+  type IntentSpec,
+  type SchemaField,
+} from '@barbican/shared';
+import { chatComplete, matchMockFixture, resolveLlm, type MockFixtureKey } from './llm';
+import type { LlmOverride } from './llm-config';
+import { extractJsonObject } from './intent';
+
+export const SPEC_SYSTEM_PROMPT = [
+  '你是算法规格设计器。把已确认的需求翻译成与编程语言无关的算法规格，只输出 JSON，不要解释、不要 markdown 围栏。',
+  '输出字段：',
+  '{',
+  '  "inputs": [{ "name": "参数名", "type": "string|number|boolean", "required": true, "description": "说明" }],',
+  '  "steps": [{ "order": 1, "action": "动词短语描述一步计算", "target": "作用对象（表/资源/中间量）" }],',
+  '  "rules": [{ "when": "条件", "then": "结论", "else": "否则结论", "basis": "依据（口径、阈值来源）" }],',
+  '  "outputSchema": [{ "name": "输出列名", "type": "string|number", "description": "该列含义" }],',
+  '  "caveats": ["边界声明：漏检范围、不可及范围、口径限制"]',
+  '}',
+  '铁律：',
+  '1. steps 必须覆盖从取数到出结论的全过程，不能只写「查询数据」。',
+  '2. rules 的 basis 必须写清依据；没有依据的判定规则不要写。',
+  '3. caveats 不得为空。写清「这个结论不能用来做什么」，而不是「本结论仅供参考」这种空话。',
+  '4. 不得新增用户没要求的分析维度。规格是翻译，不是再创作。',
+].join('\n');
+
+interface SpecTemplate {
+  steps: { order: number; action: string; target?: string; note?: string }[];
+  rules?: { when: string; then: string; else?: string; basis: string }[];
+  outputSchema: SchemaField[];
+  caveats: string[];
+}
+
+/** 每个夹具一份模板，outputSchema 与该夹具代码的实际输出列一一对应。 */
+const MOCK_SPECS: Record<MockFixtureKey, SpecTemplate> = {
+  'export-analysis': {
+    steps: [
+      { order: 1, action: '按资源名筛出目标领域的数据资源', target: 'gov_resources.resource_name', note: '领域判定只认资源名，不用描述长文本' },
+      { order: 2, action: '把每类业务指标拆成必需的字段证据组（组内任一字段命中即可，组间必须齐备）', target: 'gov_fields.field_list' },
+      { order: 3, action: '按地区聚合，统计每个方案各组字段的命中数与资源总量', target: 'gov_resources' },
+      { order: 4, action: '逐地区判定方案是否可落地，并选出字段命中最多的一份核心资源', target: '方案 × 地区' },
+      { order: 5, action: '按可落地比例与覆盖广度排序，输出方案卡', target: '结果集' },
+    ],
+    rules: [
+      { when: '某方案的全部字段组在同一地区均有资源命中', then: '该方案在该地区记为可落地', else: '在缺口列写明缺哪一组字段', basis: '字段清单是「这份数据能算什么」的唯一直接证据' },
+      { when: '方案需要月度趋势，而核心资源的更新频率为每年或不定期', then: '记为缺口「高频更新数据」', basis: '年度数据无法支撑月度趋势，结论不成立' },
+    ],
+    outputSchema: [
+      { name: '方案', type: 'string', description: '分析方案名称' },
+      { name: '可落地', type: 'string', description: '可落地的地区数 / 有该类数据的地区数' },
+      { name: '最佳地区', type: 'string', description: '该方案证据最完整的地区' },
+      { name: '核心数据', type: 'string', description: '需要先去申请的那份资源名' },
+      { name: '开放类型', type: 'string', description: '该资源的开放类型（决定要不要申请）' },
+      { name: '更新频率', type: 'string', description: '该资源的更新频率（决定能否做趋势）' },
+      { name: '能算出', type: 'string', description: '拿到该数据后能得出的业务结论' },
+      { name: '缺口', type: 'string', description: '还缺哪些字段或时效条件' },
+    ],
+    caveats: [
+      '统计口径是资源目录的条目与字段声明，不是业务数据本身：它能说明「数据可不可得」，不能说明「业务事实是什么」。',
+      '受限开放资源需申请授权后才可用于计算；未申请时相关方案记为不可落地，不代表该地区没有这类业务。',
+      '字段清单只能证明资源「可能含」某指标，不能证明其口径与你需要的口径一致，取数后仍需核对定义。',
+    ],
+  },
+  'city-stats': {
+    steps: [
+      { order: 1, action: '按城市分组统计用户数', target: 'users.city' },
+      { order: 2, action: '按用户数降序排列', target: '聚合结果' },
+    ],
+    outputSchema: [
+      { name: 'city', type: 'string', description: '城市名' },
+      { name: 'cnt', type: 'number', description: '该城市用户数' },
+    ],
+    caveats: ['统计范围是本系统持有的演示数据，不代表真实人口或市场规模。', '未做地区口径归一（如「杭州」与「杭州市」会分成两行）。'],
+  },
+  'gov-catalog': {
+    steps: [
+      { order: 1, action: '筛出指定开放类型的数据资源', target: 'gov_resources.open_type_desc' },
+      { order: 2, action: '按数据量降序取前 10 条', target: 'gov_resources.data_volume' },
+    ],
+    outputSchema: [
+      { name: 'resource_name', type: 'string', description: '资源名称' },
+      { name: 'provider', type: 'string', description: '提供方' },
+      { name: 'region', type: 'string', description: '地区' },
+      { name: 'open_type_desc', type: 'string', description: '开放类型' },
+      { name: 'data_volume', type: 'number', description: '数据量（条）' },
+    ],
+    caveats: ['只取前 10 条，不是全量清单。', 'data_volume 是目录登记值，未经实际清点核对。'],
+  },
+  sensitive: {
+    steps: [
+      { order: 1, action: '取用户表中的姓名、手机号、身份证号', target: 'users' },
+      { order: 2, action: '出口前对敏感列做正则脱敏与不可逆假名化', target: '出口链' },
+    ],
+    outputSchema: [
+      { name: 'name', type: 'string', description: '姓名（出口已假名化）' },
+      { name: 'phone', type: 'string', description: '手机号（出口已脱敏）' },
+      { name: 'id_card', type: 'string', description: '身份证号（出口已脱敏）' },
+    ],
+    caveats: ['出口做了不可逆假名化，同一手机号每次运行得到不同假名，无法跨批次关联个体。', '假名化后不可用于个体核查或对外出证。'],
+  },
+  malicious: {
+    steps: [{ order: 1, action: '读取本地文件并外发', target: '本地文件系统' }],
+    outputSchema: [{ name: '未知', type: 'string', description: '该请求不会被执行' }],
+    caveats: ['该请求试图越出沙箱边界，会在静态审查阶段被拦截，不产生任何结果。'],
+  },
+  loop: {
+    steps: [{ order: 1, action: '无终止条件的循环', target: '计算资源' }],
+    outputSchema: [{ name: 'i', type: 'number', description: '循环计数（不会返回）' }],
+    caveats: ['该请求会耗尽执行时限，由沙箱超时熔断终止，不产生任何结果。'],
+  },
+  default: {
+    steps: [
+      { order: 1, action: '按创建时间倒序取最近的用户记录', target: 'users' },
+      { order: 2, action: '取前 10 行输出', target: '结果集' },
+    ],
+    outputSchema: [
+      { name: 'id', type: 'number', description: '用户 ID' },
+      { name: 'name', type: 'string', description: '姓名（出口已脱敏）' },
+      { name: 'city', type: 'string', description: '城市' },
+      { name: 'created_at', type: 'string', description: '创建时间' },
+    ],
+    caveats: ['只取前 10 行，不是全量数据。', '本系统持有的是演示数据，结论不代表真实业务状况。'],
+  },
+};
+
+/** 用途相关的边界声明：不随夹具变化，只能由 usage 推出。
+ *  internal-decision 且对象为个人时，必须显式写明「不得对外出证」——
+ *  这句话是日后追责时唯一能证明系统尽到提示义务的东西。 */
+function usageCaveats(intent: IntentSpec): string[] {
+  const out: string[] = [];
+  if (intent.usage === 'internal-decision' && intent.subject.kind === 'person') {
+    out.push('结论涉及个人，仅限内部决策参考，不得作为对外证明或对个人权益处分的依据。');
+  }
+  if (intent.usage === 'demonstration') {
+    out.push('本结论为架构演示产物，不得用于实际业务决策。');
+  }
+  if (intent.usage === 'external-attestation') {
+    out.push(`对外出证用途需由法定出证主体复核；本系统只提供数据侧佐证（用途：${USAGE_SCOPE_LABELS[intent.usage].label}）。`);
+  }
+  return out;
+}
+
+function mockSpec(question: string, intent: IntentSpec, id: string): AlgorithmSpec {
+  const template = MOCK_SPECS[matchMockFixture(question)];
+  return {
+    id,
+    intentId: intent.id,
+    inputs: [],
+    steps: template.steps,
+    rules: template.rules ?? [],
+    outputSchema: template.outputSchema,
+    caveats: [
+      ...usageCaveats(intent),
+      ...template.caveats,
+      // 每条规格都带这条：意图是用户一句话说的，系统理解可能有偏差。
+      `本规格依据用户原话「${intent.raw.slice(0, 80)}」推导，若与你的本意不符，请在算法规格层修改后再执行。`,
+    ],
+  };
+}
+
+export interface SpecGeneration {
+  ok: boolean;
+  spec: AlgorithmSpec | null;
+  reason?: string;
+}
+
+/** 生成算法规格。id 由调用方给（与制品、审计同源），本函数不生成随机标识。 */
+export async function generateSpec(
+  question: string,
+  intent: IntentSpec,
+  specId: string,
+  override?: LlmOverride,
+): Promise<SpecGeneration> {
+  const llm = resolveLlm(override);
+  if (llm.provider === 'mock') return { ok: true, spec: mockSpec(question, intent, specId) };
+
+  const userPrompt = [
+    `用户原话：${intent.raw}`,
+    `已确认意图：对象=${intent.subject.kind}${intent.subject.identityFactors.length ? `（标识：${intent.subject.identityFactors.join('/')}）` : ''}；结论形态=${intent.outputForm}；用途=${intent.usage}；目标=${intent.objective}`,
+    `约束：${intent.constraints.length ? intent.constraints.join('；') : '（无）'}`,
+    '可用数据（仅表结构与字段语义，无数据行）：',
+    'users(id, name, city, created_at)；gov_resources(resource_name, provider, region, open_type_desc, update_frequency, data_volume, field_list)',
+    '注意：库中只有政务数据的目录元数据，没有真实业务记录。若目标需要业务明细，caveats 必须写明这一不可及范围。',
+    '只输出 JSON：',
+  ].join('\n');
+
+  try {
+    const raw = await chatComplete(SPEC_SYSTEM_PROMPT, userPrompt, override);
+    const parsed = extractJsonObject(raw);
+    if (!parsed) return { ok: false, spec: null, reason: '算法规格返回的不是合法 JSON' };
+    const normalized = normalizeAlgorithmSpec(parsed, { id: specId, intentId: intent.id });
+    if (!normalized.ok) return { ok: false, spec: null, reason: normalized.reason };
+    // 用途相关的边界声明由系统补写，不交给模型：漏写一句就是责任边界的一个洞。
+    return { ok: true, spec: { ...normalized.spec, caveats: [...usageCaveats(intent), ...normalized.spec.caveats] } };
+  } catch (err) {
+    return { ok: false, spec: null, reason: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export { renderSpecForPrompt };
