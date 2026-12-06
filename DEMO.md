@@ -54,6 +54,7 @@ node scripts/inject-task.mjs <代码文件> [--task-id <uuid>] [--key <私钥路
 | 症状 | 原因与处理 |
 |---|---|
 | 城门启动即退 `缺少环境变量 GATE_PUBLIC_KEY_PATH` | env 未设置；见启动命令表 |
+| UI `生成失败（sign）：缺少环境变量 SCOUT_PRIVATE_KEY_PATH` | 启动 scout 未带 env 前缀（私钥惰性加载，签名时才报错，启动不拦）；补 env 重启即可，Windows 注意 shell 前缀语法差异（见上方注记） |
 | `公钥文件不存在` / `私钥文件不存在` | 先 `pnpm gen-keys`；相对路径按仓库根解析，确认 env 指向 `keys/` 内文件 |
 | 瓮城报 `数据库不存在` | 先 `pnpm seed-demo` |
 | UI 轮询超时（15s） | 看中间/右侧终端是否有摆渡与执行日志；注入路径的任务本就不走 UI |
