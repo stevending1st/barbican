@@ -74,6 +74,13 @@ export interface PrivacyOptions {
   k?: number;
   /** true 时禁用假名化（仅 k-匿名），用于测试对照。 */
   disablePseudonym?: boolean;
+  /** A1：结果列名 → 原始列名映射（由宿主侧 stmt.columns() 采集）。
+   *  没有它，`SELECT name AS n` 就能绕过列名判定，姓名原样出网——列名是可被 guest
+   *  任意改写的，只有数据库给的原始列名才可信。 */
+  columnOrigins?: Record<string, string>;
+  /** A1 值级污点：敏感列出现过的原值。guest 在 JS 层把列改名（`rows.map(r => ({x: r.n}))`）
+   *  时列名映射失效，但值不会变——某列值命中此集合，即按敏感列处理。 */
+  sensitiveValues?: ReadonlySet<string>;
 }
 
 export interface PrivacyResult {
@@ -92,8 +99,17 @@ export function applyPrivacy(rows: DbRow[], options: PrivacyOptions): PrivacyRes
   }
 
   const columns = Object.keys(rows[0]);
-  const sensitive = columns.filter(isSensitiveColumn);
-  const quasi = columns.filter(isQuasiIdentifier);
+  // A1：按原始列名判敏感度。别名 `n` 本身不含任何语义，用它判定必然漏；映射缺失时
+  // 退回结果列名（行为与修复前一致，但不会静默放行——A2 已封住表达式变形路径）。
+  const originOf = (col: string): string => options.columnOrigins?.[col] ?? col;
+  // A1 值级兜底：列名被 JS 层改写时，值仍是敏感列原值。
+  const taintedByValue = (col: string): boolean => {
+    const known = options.sensitiveValues;
+    if (!known || known.size === 0) return false;
+    return rows.some((r) => typeof r[col] === 'string' && known.has(r[col] as string));
+  };
+  const sensitive = columns.filter((c) => isSensitiveColumn(originOf(c)) || taintedByValue(c));
+  const quasi = columns.filter((c) => isQuasiIdentifier(originOf(c)));
 
   // 1) 假名化：命中敏感列的字符串值替换为假名；null 保持（缺值不是标识）。
   const pseudoRows: DbRow[] = options.disablePseudonym

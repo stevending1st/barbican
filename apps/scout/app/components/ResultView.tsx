@@ -215,6 +215,8 @@ const FRIENDLY_MESSAGES: Record<string, string> = {
   GATE_SIGNATURE_INVALID: '投递物签名校验失败，已拦截',
   GATE_CONTROL_CHAR: '投递物含非法字符，已拦截',
   GATE_BAD_UTF8: '投递物编码不合法，已拦截',
+  UNSAFE_QUERY: '查询包含可能绕过脱敏的表达式，已拦截',
+  QUERY_BUDGET_EXCEEDED: '单次分析的取数总量超限，已拦截',
   SANDBOX_ERROR: '代码未通过沙箱安全校验，已拦截',
   UNKNOWN: '任务处理异常，已拦截',
 };

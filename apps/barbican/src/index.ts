@@ -98,8 +98,14 @@ async function main(): Promise<void> {
       } else {
         // 出口链顺序：正则脱敏（FR-305）→ 不可逆假名化 + k-匿名（FR-307）→ 总量校验（FR-304）。
         // 假名化在脱敏后：先抹去手机号/身份证原文，避免敏感原值进入 HMAC 输入。
+        // A1：columnOrigins 来自宿主侧 stmt.columns()，用于还原 alias 后的原始列名；
+        // sensitiveValues 兜住 guest 在 JS 层把敏感列改名后的结果列。
         const sanitized = sanitizeRows(result.rows);
-        const privacy = applyPrivacy(sanitized, { salt });
+        const privacy = applyPrivacy(sanitized, {
+          salt,
+          columnOrigins: result.columnOrigins,
+          sensitiveValues: new Set(result.sensitiveValues),
+        });
         if (privacy.pseudonymizedColumns > 0 || privacy.suppressedRows > 0) {
           log(`不可逆处理：假名化 ${privacy.pseudonymizedColumns} 列，k-匿名抑制 ${privacy.suppressedRows} 行`);
         }

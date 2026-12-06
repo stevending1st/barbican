@@ -27,7 +27,14 @@ const MAX_STACK_SIZE_BYTES = 1024 * 1024;
 const WALL_CLOCK_MARGIN_MS = 2_000;
 
 export type TaskRunOutcome =
-  | { ok: true; rows: DbRow[] }
+  | {
+      ok: true;
+      rows: DbRow[];
+      /** A1：结果列名 → 原始列名（还原 alias）。 */
+      columnOrigins: Record<string, string>;
+      /** A1：敏感列出现过的原值（识别 guest 在 JS 层改名后的列）。 */
+      sensitiveValues: string[];
+    }
   | { ok: false; code: ErrorCode; message: string };
 
 export interface SandboxRunner {
@@ -55,8 +62,9 @@ export async function createSandboxRunner(db: DbBridge): Promise<SandboxRunner> 
   });
 
   const execute = async (code: string): Promise<TaskRunOutcome> => {
-    // 任务开始即清空上次失败记录：guest 捕获 DB 错误后任务成功时，不能让错误码残留到下一任务。
-    db.takeLastError();
+    // 任务开始即重置宿主侧状态：错误槽、A3 取数预算、A1 列来源。
+    // 串行执行下这是唯一的安全复位点；漏掉会让上一任务的预算/别名映射污染下一任务。
+    db.resetTaskState();
 
     // FR-303 墙钟兜底：防 runSandboxed 在极端情形下永不 settle。
     let wallClockTimer: ReturnType<typeof setTimeout> | undefined;
@@ -78,7 +86,14 @@ export async function createSandboxRunner(db: DbBridge): Promise<SandboxRunner> 
         if (!Array.isArray(result.data)) {
           return { ok: false, code: ERROR_CODES.SANDBOX_ERROR, message: '任务未返回结果数组（export default 须为 rows 数组）' };
         }
-        return { ok: true, rows: result.data as DbRow[] };
+        // A1：把「结果列名 → 原始列名」与敏感列原值带出沙箱，出口层据此还原 alias、
+        // 并识别 guest 在 JS 层改名后的列。两者都只在本进程内传递，不进入结果、不回传外网。
+        return {
+          ok: true,
+          rows: result.data as DbRow[],
+          columnOrigins: db.takeColumnOrigins(),
+          sensitiveValues: db.takeSensitiveValues(),
+        };
       }
 
       // 失败路径一：宿主侧已记录的 DB 错误（guest 异常穿越边界可能丢失 name/message，

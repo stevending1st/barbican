@@ -9,7 +9,7 @@
   },
   "scripts": {
     "build": "pnpm --filter @barbican/shared build && pnpm -r build",
-    "test": "pnpm --filter @barbican/shared build && pnpm --filter @barbican/barbican exec tsx ../../tests/ast-review.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/sanitize.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/privacy.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/admission.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/registry.test.ts",
+    "test": "pnpm --filter @barbican/shared build && pnpm --filter @barbican/barbican exec tsx ../../tests/ast-review.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/sanitize.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/privacy.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/leak-guard.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/admission.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/registry.test.ts",
     "gen-keys": "node scripts/gen-keys.mjs",
     "seed-demo": "node scripts/seed-demo-db.mjs",
     "dev:scout": "pnpm --filter @barbican/scout dev",
