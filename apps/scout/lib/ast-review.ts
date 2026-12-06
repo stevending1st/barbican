@@ -8,19 +8,11 @@
  *  审查耗时 < 100ms（ts.createSourceFile 对小代码片段为毫秒级，S6 实测）。
  *  语法非法的代码不在本层拦截（AST 走查可能漏检），由沙箱运行时兜底（SANDBOX_ERROR）。 */
 import ts from 'typescript';
-import { CAP_MODULE } from '@barbican/shared';
+import { CAP_MODULE, FORBIDDEN_GLOBALS } from '@barbican/shared';
 
-/** FR-104 指定拦截的标识符（PRD 原清单，未增删）。 */
-const BLOCKED_IDENTIFIERS = new Set([
-  'process',
-  'require',
-  'eval',
-  'Function',
-  'Buffer',
-  'globalThis',
-  'fetch',
-  'XMLHttpRequest',
-]);
+/** FR-104 指定拦截的标识符。清单收敛到 shared 的 FORBIDDEN_GLOBALS：
+ *  瓮城侧的注册准入（admission.ts）用的是同一份，避免两处规则漂移。 */
+const BLOCKED_IDENTIFIERS = new Set<string>(FORBIDDEN_GLOBALS);
 
 export type ReviewResult = { ok: true } | { ok: false; reason: string };
 

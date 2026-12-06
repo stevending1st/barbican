@@ -76,6 +76,8 @@ export const ENV_KEYS = {
   barbicanDbPath: 'BARBICAN_DB_PATH',
   /** 域 3 假名化 HMAC 盐文件路径（FR-307；仅内网可读，未设置时进程内随机）。 */
   pseudonymSaltPath: 'PSEUDONYM_SALT_PATH',
+  /** 函数注册表库路径（流水线段 4 制品资产；未设置时默认 data/registry.db）。 */
+  registryDbPath: 'REGISTRY_DB_PATH',
   /** 域 1 LLM 接入（FR-103）：provider 选择（mock 默认 / openai 兼容端点），均经环境变量注入。 */
   llmProvider: 'LLM_PROVIDER',
   llmApiKey: 'LLM_API_KEY',
