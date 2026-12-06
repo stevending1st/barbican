@@ -41,3 +41,7 @@ coverage/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# 本地工具数据（编辑器/助手的工作区状态，非项目资产）
+.atomcode/
+.workbuddy/
