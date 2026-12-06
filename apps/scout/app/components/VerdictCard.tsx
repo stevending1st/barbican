@@ -117,6 +117,17 @@ export function VerdictCard({ verdict }: { verdict: FeasibilityVerdict }) {
         ) : null}
       </div>
 
+      {verdict.declarationNotes && verdict.declarationNotes.length > 0 ? (
+        <div style={{ marginTop: 8, fontSize: 12, color: 'var(--color-warning-text, #ad6800)' }}>
+          <div style={{ marginBottom: 2 }}>方案集已按规则调整（评估口径随之变化）：</div>
+          <ul style={{ margin: 0, paddingLeft: 18 }}>
+            {verdict.declarationNotes.map((n) => (
+              <li key={n}>{n}</li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+
       {plans.length > 0 ? (
         <div style={{ marginTop: 6 }}>
           {plans.map((p) => (

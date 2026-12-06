@@ -5,8 +5,11 @@ import {
   assessFeasibility,
   assessPlans,
   encodeProbeRequest,
+  normalizePlanSet,
   parseProbeRows,
   renderVerdictForPrompt,
+  PROBE_MAX_GROUPS,
+  PROBE_MAX_PLANS,
   type IntentSpec,
   type PlanSet,
   type ProbeRow,
@@ -50,7 +53,76 @@ const row = (over: Partial<ProbeRow> = {}): ProbeRow => ({
   ...over,
 });
 
-// ─────────── 方案集收口：非法方案集必须在出门前被拒 ───────────
+// ─────────── 真实模型路径的方案集收口（normalizePlanSet）───────────
+// mock 永远给规矩的声明，真实模型不会：它会多给方案、给重名、忘写说明。
+// 这些形态以前只在域 1 里被静默修掉，用户看不到「我说的哪些没被评估」。
+{
+  const raw = (v: unknown) => normalizePlanSet(v);
+
+  const wellFormed = raw({
+    keywords: ['进出口', '外贸'],
+    plans: [{ plan: '规模对比', need: [['金额', '进出口']], out: '各地规模位次' }],
+  });
+  check('收口 合法声明通过', wellFormed.ok && wellFormed.planSet !== null);
+  check('收口 合法声明无改动说明', wellFormed.notes.length === 0, wellFormed.notes.join('|'));
+  check(
+    '收口 输出可直接编码（两处规则不漂）',
+    wellFormed.planSet !== null && encodeProbeRequest(wellFormed.planSet).ok,
+  );
+
+  check('收口 非对象被拒', !raw(null).ok && !raw([1, 2]).ok && !raw('x').ok);
+  check('收口 无关键词被拒', !raw({ plans: [{ plan: 'p', need: [['金额']], out: 'o' }] }).ok);
+  check('收口 全是空方案被拒', !raw({ keywords: ['a'], plans: [{ plan: 'p', need: [[]], out: 'o' }] }).ok);
+
+  // 重名：探针结果按方案名归并，两个同名方案会把证据混成一份，裁决看着更完整其实是拼的。
+  const dup = raw({
+    keywords: ['a'],
+    plans: [
+      { plan: '规模对比', need: [['金额']], out: 'o1' },
+      { plan: '规模对比', need: [['月份']], out: 'o2' },
+    ],
+  });
+  check('收口 重名方案只留一份', dup.planSet?.plans.length === 1, JSON.stringify(dup.planSet));
+  check('收口 重名有说明', dup.notes.some((n) => n.includes('重名')), dup.notes.join('|'));
+
+  // 超限：截断但不静默——用户必须知道有几个方案没被评估。
+  const tooMany = raw({
+    keywords: ['a'],
+    plans: Array.from({ length: 9 }, (_, i) => ({ plan: `p${i}`, need: [['金额']], out: 'o' })),
+  });
+  check('收口 方案超限截断到上限', tooMany.planSet?.plans.length === PROBE_MAX_PLANS, String(tooMany.planSet?.plans.length));
+  check('收口 截断有说明', tooMany.notes.some((n) => n.includes('超出上限')), tooMany.notes.join('|'));
+
+  const tooManyGroups = raw({
+    keywords: ['a'],
+    plans: [{ plan: 'p', need: [['a'], ['b'], ['c'], ['d'], ['e']], out: 'o' }],
+  });
+  check('收口 证据组超限截断', tooManyGroups.planSet?.plans[0].need.length === PROBE_MAX_GROUPS);
+  check('收口 证据组截断有说明', tooManyGroups.notes.some((n) => n.includes('证据组') || n.includes('组证据')), tooManyGroups.notes.join('|'));
+
+  // 缺「能算出什么」不丢方案：证据组才是评估依据，说明只是给人看的。
+  const noOut = raw({ keywords: ['a'], plans: [{ plan: '规模对比', need: [['金额']] }] });
+  check('收口 缺说明仍保留方案', noOut.planSet?.plans.length === 1);
+  check('收口 缺说明用方案名兜底', noOut.planSet?.plans[0].out === '规模对比', noOut.planSet?.plans[0].out);
+  check('收口 缺说明有告知', noOut.notes.some((n) => n.includes('能算出')), noOut.notes.join('|'));
+
+  // 组内/关键词去重：同义词重复会让 LIKE 参数重复，白占预算。
+  const dupWords = raw({ keywords: ['进出口', '进出口', ' '], plans: [{ plan: 'p', need: [['金额', '金额']], out: 'o' }] });
+  check('收口 关键词去重去空', dupWords.planSet?.keywords.length === 1, JSON.stringify(dupWords.planSet?.keywords));
+  check('收口 组内字段去重', dupWords.planSet?.plans[0].need[0].length === 1);
+
+  // 收口后的方案集必须始终能被 encodeProbeRequest 接受，否则两处规则又分家了。
+  const samples = [dup, tooMany, tooManyGroups, noOut, dupWords]
+    .map((r) => r.planSet)
+    .filter((p): p is NonNullable<typeof p> => p !== null);
+  check(
+    '收口 全部样本均通过后续编码',
+    samples.every((p) => encodeProbeRequest(p).ok),
+    samples.map((p) => encodeProbeRequest(p).ok).join(','),
+  );
+}
+
+
 {
   check('方案集 合法即编码', encodeProbeRequest(planSet).ok);
   check('方案集 无关键词被拒', !encodeProbeRequest({ keywords: [], plans: planSet.plans }).ok);

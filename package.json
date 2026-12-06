@@ -17,6 +17,7 @@
     "dev:gate": "pnpm --filter @barbican/gate dev",
     "dev:barbican": "pnpm --filter @barbican/barbican dev",
     "seed-fn": "pnpm --filter @barbican/barbican exec tsx ../../scripts/seed-fn.ts",
-    "seed-probe": "pnpm --filter @barbican/barbican exec tsx ../../scripts/seed-probe.ts"
+    "seed-probe": "pnpm --filter @barbican/barbican exec tsx ../../scripts/seed-probe.ts",
+    "check-declare": "pnpm --filter @barbican/barbican exec tsx ../../scripts/check-declare.ts"
   }
 }

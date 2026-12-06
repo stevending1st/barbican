@@ -10,7 +10,9 @@
  *  界面照实展示「本次未做可行性裁决」。这与出口侧「空结果 columnsVerified=false」是同一条原则。 */
 
 import {
+  assessFeasibility,
   encodeProbeRequest,
+  normalizePlanSet,
   parseProbeRows,
   PROBE_SERVICE,
   type CallEnvelope,
@@ -18,7 +20,6 @@ import {
   type IntentSpec,
   type PlanSet,
 } from '@barbican/shared';
-import { assessFeasibility } from '@barbican/shared';
 import { chatComplete, resolveLlm } from './llm';
 import type { LlmOverride } from './llm-config';
 import { extractJsonObject } from './intent';
@@ -95,35 +96,8 @@ const EXPORT_PLAN_SET: PlanSet = {
   ],
 };
 
-/** 方案集的收口：模型输出按不可信输入处理，非法项丢弃而不是猜。 */
-function normalizePlanSet(raw: unknown): PlanSet | null {
-  if (!raw || typeof raw !== 'object') return null;
-  const src = raw as Record<string, unknown>;
-  const keywords = Array.isArray(src.keywords)
-    ? src.keywords.filter((k): k is string => typeof k === 'string').map((k) => k.trim()).filter(Boolean).slice(0, 10)
-    : [];
-  const plansRaw = Array.isArray(src.plans) ? src.plans : [];
-  const plans = plansRaw
-    .slice(0, 6)
-    .map((item) => {
-      const p = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
-      const need = Array.isArray(p.need)
-        ? p.need
-            .filter((g): g is unknown[] => Array.isArray(g))
-            .map((g) => g.filter((x): x is string => typeof x === 'string').map((x) => x.trim()).filter(Boolean))
-            .filter((g) => g.length > 0)
-            .slice(0, 4)
-        : [];
-      return {
-        plan: typeof p.plan === 'string' ? p.plan.trim().slice(0, 60) : '',
-        need,
-        out: typeof p.out === 'string' ? p.out.trim().slice(0, 200) : '',
-        trend: p.trend === true,
-      };
-    })
-    .filter((p) => p.plan !== '' && p.need.length > 0 && p.out !== '');
-  return keywords.length && plans.length ? { keywords, plans } : null;
-}
+/** 方案集的收口在 shared（`normalizePlanSet`）：它要能被单元测试直接覆盖，
+ *  也要和 `parseProbeRows` 放在一起——两者都是「跨域拿回来的东西不可信」。 */
 
 /** 「目录里确实没有」的演示夹具：用来演练**不可行**这条路径。
  *  为什么需要它：只演示「可行」的产品，等于把最需要解释的判断藏起来——
@@ -157,11 +131,20 @@ const MOCK_PLAN_SETS: { keywords: RegExp; planSet: PlanSet }[] = [
   { keywords: /进出口|进口|出口|外贸|海关|口岸|报关|跨境|通关|贸易/, planSet: EXPORT_PLAN_SET },
 ];
 
-/** 声明方案集。mock 走目录夹具（只覆盖演示问题），真实模型走受限 JSON 生成。 */
-async function declarePlanSet(question: string, override?: LlmOverride): Promise<PlanSet | null> {
+/** 声明方案集。mock 走目录夹具（只覆盖演示问题），真实模型走受限 JSON 生成。
+ *  真实路径的三个已知失败形态都在 shared 的收口里处理并记 note：
+ *  一次给太多方案、给重名方案、忘写「能算出什么」。 */
+export interface PlanDeclaration {
+  planSet: PlanSet | null;
+  notes: string[];
+  reason?: string;
+}
+
+export async function declarePlanSet(question: string, override?: LlmOverride): Promise<PlanDeclaration> {
   const llm = resolveLlm(override);
   if (llm.provider === 'mock') {
-    return MOCK_PLAN_SETS.find((f) => f.keywords.test(question))?.planSet ?? null;
+    const fixture = MOCK_PLAN_SETS.find((f) => f.keywords.test(question));
+    return fixture ? { planSet: fixture.planSet, notes: [] } : { planSet: null, notes: [] };
   }
   try {
     const raw = await chatComplete(
@@ -170,10 +153,13 @@ async function declarePlanSet(question: string, override?: LlmOverride): Promise
       override,
     );
     const parsed = extractJsonObject(raw);
-    return parsed ? normalizePlanSet(parsed) : null;
+    if (!parsed) return { planSet: null, notes: [], reason: '模型返回的不是合法 JSON' };
+    const normalized = normalizePlanSet(parsed);
+    return { planSet: normalized.planSet, notes: normalized.notes, reason: normalized.reason };
   } catch (err) {
-    log(`方案集声明失败：${err instanceof Error ? err.message : String(err)}`);
-    return null;
+    const reason = err instanceof Error ? err.message : String(err);
+    log(`方案集声明失败：${reason}`);
+    return { planSet: null, notes: [], reason: `方案集声明失败：${reason}` };
   }
 }
 
@@ -183,8 +169,9 @@ export interface ProbeResult {
   reason?: string;
 }
 
-/** 调平台探针：签名投递后等结果文件。域 1 只拿到聚合行，拿不到明细。 */
-async function runProbe(request: string): Promise<ProbeResult> {
+/** 调平台探针：签名投递后等结果文件。域 1 只拿到聚合行，拿不到明细。
+ *  导出供 `scripts/check-declare.ts` 做真实模型路径的体检（诊断脚本，非生产调用方）。 */
+export async function runProbe(request: string): Promise<ProbeResult> {
   let taskId: string;
   try {
     const envelope: CallEnvelope = {
@@ -214,6 +201,8 @@ export interface FeasibilityOutcome {
   verdict: FeasibilityVerdict;
   /** 方案集为空（无法声明）时也是 true——「没做」与「做了但不懂」要分开说。 */
   planSet: PlanSet | null;
+  /** 方案集被收口时的改动（截断/去重/兜底），随裁决带回界面。 */
+  notes: string[];
 }
 
 /** 段 2 主入口。永不抛错：裁决失败是一种需要如实上报的结果，不是异常。 */
@@ -222,17 +211,19 @@ export async function runFeasibility(
   intent: IntentSpec,
   override?: LlmOverride,
 ): Promise<FeasibilityOutcome> {
-  const planSet = await declarePlanSet(question, override);
+  const declaration = await declarePlanSet(question, override);
+  const planSet = declaration.planSet;
   if (!planSet) {
     // 单表统计类问题没有「方案」可拆，不需要探针；但要说清「没做」而不是「通过」。
     return {
       planSet: null,
+      notes: declaration.notes,
       verdict: assessFeasibility({
         intent,
         planSet: { keywords: [], plans: [] },
         rows: [],
         probed: false,
-        probedNote: '本次未拆出分析方案（非分析型问题），未做可行性裁决',
+        probedNote: declaration.reason ?? '本次未拆出分析方案（非分析型问题），未做可行性裁决',
       }),
     };
   }
@@ -241,7 +232,15 @@ export async function runFeasibility(
   if (!encoded.ok) {
     return {
       planSet,
-      verdict: assessFeasibility({ intent, planSet, rows: [], probed: false, probedNote: `方案集不可用：${encoded.reason}` }),
+      notes: declaration.notes,
+      verdict: assessFeasibility({
+        intent,
+        planSet,
+        rows: [],
+        probed: false,
+        probedNote: `方案集不可用：${encoded.reason}`,
+        declarationNotes: declaration.notes,
+      }),
     };
   }
 
@@ -250,13 +249,27 @@ export async function runFeasibility(
     log(`可行性探针未完成：${probe.reason}`);
     return {
       planSet,
-      verdict: assessFeasibility({ intent, planSet, rows: [], probed: false, probedNote: probe.reason ?? '探针未返回结果' }),
+      notes: declaration.notes,
+      verdict: assessFeasibility({
+        intent,
+        planSet,
+        rows: [],
+        probed: false,
+        probedNote: probe.reason ?? '探针未返回结果',
+        declarationNotes: declaration.notes,
+      }),
     };
   }
 
-  const verdict = assessFeasibility({ intent, planSet, rows: probe.rows, probed: true });
+  const verdict = assessFeasibility({
+    intent,
+    planSet,
+    rows: probe.rows,
+    probed: true,
+    declarationNotes: declaration.notes,
+  });
   log(
     `可行性裁决：${verdict.decision}（可落地方案 ${verdict.plans?.filter((p) => p.landableRegions > 0).length ?? 0}/${verdict.plans?.length ?? 0}）`,
   );
-  return { verdict, planSet };
+  return { verdict, planSet, notes: declaration.notes };
 }

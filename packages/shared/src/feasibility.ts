@@ -104,6 +104,91 @@ export function parseProbeRows(raw: unknown): ProbeRow[] {
   return rows;
 }
 
+/** 方案集收口：模型输出按不可信输入处理。
+ *
+ *  与 `encodeProbeRequest` 的分工：本函数管**形状**（类型、空值、重名、超限），
+ *  `encodeProbeRequest` 管**语义门槛**（组数、字符预算）——后者是最后一道，不该被前者绕过。
+ *
+ *  超限一律截断但**必记 note**：静默截断会让人以为所有方案都被评估过了。
+ *  重名一律丢弃并记 note：探针结果按方案名归并，两个同名方案会把证据混成一份，
+ *  裁决看上去更完整而实际是拼起来的。
+ *
+ *  这段逻辑此前只在域 1 里，且先截断再交给 encodeProbeRequest——于是那边的超限拒斥
+ *  永远不会触发（截断后必然合规），等于一道死闸。移到 shared 是为了能被测试，也是因为它
+ *  与 parseProbeRows 同族：都是「跨域拿回来的东西不可信」。 */
+export interface PlanSetParse {
+  ok: boolean;
+  planSet: PlanSet | null;
+  reason?: string;
+  notes: string[];
+}
+
+const PLAN_NAME_MAX = 60;
+const PLAN_OUT_MAX = 200;
+const PLAN_WORD_MAX = 40;
+
+export function normalizePlanSet(raw: unknown): PlanSetParse {
+  const notes: string[] = [];
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, planSet: null, reason: '方案集不是 JSON 对象', notes };
+  }
+
+  const src = raw as Record<string, unknown>;
+  const asWord = (v: unknown): string => (typeof v === 'string' ? v.trim().slice(0, PLAN_WORD_MAX) : '');
+  const uniq = (xs: string[]): string[] => [...new Set(xs)];
+
+  let keywords = Array.isArray(src.keywords) ? uniq(src.keywords.map(asWord)).filter(Boolean) : [];
+  if (keywords.length > PROBE_MAX_KEYWORDS) {
+    notes.push(`领域关键词 ${keywords.length} 个超出上限 ${PROBE_MAX_KEYWORDS}，已保留前 ${PROBE_MAX_KEYWORDS} 个`);
+    keywords = keywords.slice(0, PROBE_MAX_KEYWORDS);
+  }
+  if (keywords.length === 0) return { ok: false, planSet: null, reason: '模型没有给出领域关键词', notes };
+
+  const plansRaw = Array.isArray(src.plans) ? src.plans : [];
+  const seen = new Set<string>();
+  const plans: PlanSet['plans'] = [];
+  let dup = 0;
+  let noOut = 0;
+
+  for (const item of plansRaw) {
+    const p = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+    const name = typeof p.plan === 'string' ? p.plan.trim().slice(0, PLAN_NAME_MAX) : '';
+    if (!name) continue;
+    if (seen.has(name)) {
+      dup += 1;
+      continue;
+    }
+    let need = Array.isArray(p.need)
+      ? p.need
+          .filter((g): g is unknown[] => Array.isArray(g))
+          .map((g) => uniq(g.map(asWord)).filter(Boolean))
+          .filter((g) => g.length > 0)
+      : [];
+    if (need.length === 0) continue;
+    if (need.length > PROBE_MAX_GROUPS) {
+      notes.push(`方案「${name}」有 ${need.length} 组证据，超出上限 ${PROBE_MAX_GROUPS}，已保留前 ${PROBE_MAX_GROUPS} 组`);
+      need = need.slice(0, PROBE_MAX_GROUPS);
+    }
+    let out = typeof p.out === 'string' ? p.out.trim().slice(0, PLAN_OUT_MAX) : '';
+    if (!out) {
+      out = name; // 缺说明不丢方案：证据组才是评估依据，说明只是给人看的
+      noOut += 1;
+    }
+    seen.add(name);
+    plans.push({ plan: name, need, out, ...(p.trend === true ? { trend: true } : {}) });
+  }
+
+  if (dup > 0) notes.push(`丢弃 ${dup} 个重名方案：探针结果按方案名归并，重名会把两份证据混成一份`);
+  if (noOut > 0) notes.push(`${noOut} 个方案缺少「能算出什么」的说明，已暂用方案名代替`);
+  if (plans.length === 0) return { ok: false, planSet: null, reason: '未解析出任何可评估的分析方案', notes };
+  if (plans.length > PROBE_MAX_PLANS) {
+    notes.push(`方案 ${plans.length} 个超出上限 ${PROBE_MAX_PLANS}，已保留前 ${PROBE_MAX_PLANS} 个`);
+    plans.length = PROBE_MAX_PLANS;
+  }
+
+  return { ok: true, planSet: { keywords, plans }, notes };
+}
+
 const clamp01 = (n: number): number => (n < 0 ? 0 : n > 1 ? 1 : n);
 const ratio = (a: number, b: number): number => (b > 0 ? clamp01(a / b) : 0);
 
@@ -118,6 +203,8 @@ export interface AssessInput {
   /** 探针是否真的跑成了。false 时产出 decision='unknown'，绝不产出 viable。 */
   probed: boolean;
   probedNote?: string;
+  /** 方案集被收口时的改动说明，原样带回裁决（见 normalizePlanSet）。 */
+  declarationNotes?: string[];
 }
 
 /** 逐方案评估。规则全部可回溯到具体字段命中数，不接受「模型觉得可用」。 */
@@ -229,6 +316,7 @@ export function assessFeasibility(input: AssessInput): FeasibilityVerdict {
     plans,
     probed,
     ...(input.probedNote ? { probedNote: input.probedNote } : {}),
+    ...(input.declarationNotes?.length ? { declarationNotes: input.declarationNotes } : {}),
   };
 }
 
