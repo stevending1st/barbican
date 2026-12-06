@@ -37,18 +37,25 @@ const removeIfExists = (p: string): void => {
 };
 
 /** 城门拦截回传（FR-404）：fail-closed 删除投递物后，写 .reject 凭证到 inbound，
- *  由域 3 翻译成 domain:'gate' 的 error outcome。凭证仅承载错误码与可读原因，不含数据行。 */
+ *  由域 3 翻译成 domain:'gate' 的 error outcome。凭证仅承载错误码与可读原因，不含数据行。
+ *
+ *  必须「先写临时文件再 rename」：inbound 是被瓮城 chokidar 监听的目录，直接 writeFileSync
+ *  会让监听方在内容落盘前就收到 add 事件，读到空文件 → JSON 解析失败 → 真实错误码丢失，
+ *  退化成 UNKNOWN「城门校验拦截」（实测偶发，1/3 请求命中）。rename 在目标目录内是原子操作，
+ *  监听方看到文件时内容必然完整——与任务文件的摆渡语义保持一致。 */
 const writeReject = (inboundDir: string, taskId: string, code: ErrorCode, reason: string): void => {
-  writeFileSync(
-    path.join(inboundDir, rejectFileName(taskId)),
-    JSON.stringify({ taskId, code, reason }),
-    'utf8',
-  );
+  const target = path.join(inboundDir, rejectFileName(taskId));
+  const tmp = `${target}.tmp`; // 后缀不是 .reject，瓮城的 'add' 分支不会误处理
+  writeFileSync(tmp, JSON.stringify({ taskId, code, reason }), 'utf8');
+  renameSync(tmp, target);
   log(paint.red, reason, '🔴');
 };
 
-/** .sig 配对等待：M4 斥候可能先写 .task.ts 后写 .sig；等待超时仍缺席按签名校验失败处理（fail-closed）。 */
-const SIG_WAIT_MS = 500;
+/** .sig 配对等待：M4 斥候可能先写 .task.ts 后写 .sig；等待超时仍缺席按签名校验失败处理（fail-closed）。
+ *  超时值取 2000ms 而非 500ms：斥候与 Next 同进程，一次路由编译/GC 停顿就可能把「写 .task.ts」
+ *  与「写 .sig」拉开数百毫秒，500ms 会把正常的投递误判为签名失败（实测在高负载编译期偶发）。
+ *  该等待只影响失败路径的判定速度——签名就位时立即返回，happy path 无额外延迟。 */
+const SIG_WAIT_MS = 2000;
 const waitSig = async (sigPath: string, timeoutMs: number): Promise<string | null> => {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
