@@ -146,13 +146,38 @@ const cleanStringList = (v: unknown, maxItems = 12, maxLen = 160): string[] => {
     .slice(0, maxItems);
 };
 
+/** 目标的最短长度：更短的话（「好吗」「嗯？」）承载不了目标，仍交给澄清。 */
+const MIN_OBJECTIVE_CHARS = 6;
+
+/** 提问特征。刻意收窄——「什么」这类过于宽泛的词不列入：
+ *  误判的代价是 objective 填了一句不是目标的话，比 null 更糟（null 至少会触发反问）。 */
+const QUESTION_HINT =
+  /[?？]|哪[个些里儿种家块片条]|多少|多大|多远|多长|几[个家年天人]|怎么|如何|怎样|是否|能否|可否|能不能|可不可以|要不要|该不该|值不值|为什么|为何|吗\s*$/;
+
+/** 从原话推出目标：原话本身是问句时，它就是要回答的问题。
+ *
+ *  只在模型漏抽时兜底。此前「我想在杭州开一家水果店，选哪个小区比较好」的目标被模型
+ *  判成空，系统于是反问「用一句话说明这次要回答什么问题」——用户明明已经问了，
+ *  这一轮纯属白耗，而且会让人以为系统没在听。
+ *  这里只做「摘取」，不做「改写」：改写会引入用户没说的分析维度，
+ *  而澄清卡的职责是问清没说的事，不是替人重写需求。
+ *  陈述式需求（「我想开一家水果店」）不兜底——它确实还没说要回答什么。 */
+export function inferObjective(raw: string): string | null {
+  const t = raw.trim();
+  if (t.length < MIN_OBJECTIVE_CHARS) return null;
+  if (!QUESTION_HINT.test(t)) return null;
+  return t.slice(0, 300);
+}
+
 /** 约束字段的收窄：只接受有限数。模型常把范围写成字符串（"1-20"），这种写法不猜，
  *  直接当未提供——猜错的区间会在执行期拦掉本该通过的调用，比没有区间更糟。 */
 const cleanNumber = (v: unknown): number | undefined =>
   typeof v === 'number' && Number.isFinite(v) ? v : undefined;
 
 /** 把模型返回的 JSON（unknown）收成草稿。
- *  两处刻意保守：不认识的值一律丢弃（不猜最近似项）；usage 只进 proposedUsage。 */
+ *  两处刻意保守：不认识的值一律丢弃（不猜最近似项）；usage 只进 proposedUsage。
+ *  objective 例外：模型漏抽时从原话摘取（见 inferObjective）——它是用户自己说的话，
+ *  不是系统猜的，摘取不违反「不替用户补默认值」。 */
 export function normalizeIntentDraft(raw: unknown, question: string): IntentDraft {
   const src = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
   const subject = (src.subject && typeof src.subject === 'object' ? src.subject : {}) as Record<string, unknown>;
@@ -163,7 +188,7 @@ export function normalizeIntentDraft(raw: unknown, question: string): IntentDraf
     raw: question,
     subjectKind,
     identityFactors: cleanStringList(subject.identityFactors ?? src.identityFactors, 6, 40),
-    objective: cleanString(src.objective, 300),
+    objective: cleanString(src.objective, 300) ?? inferObjective(question),
     outputForm: isOutputForm(outputFormRaw) ? outputFormRaw : null,
     usage: null, // 铁律：模型不能替人决定用途
     proposedUsage: isUsageScope(usageRaw) ? usageRaw : null,

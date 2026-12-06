@@ -10,6 +10,7 @@ import {
   BALANCED_INTENT_POLICY,
   describeIntent,
   emptyDraft,
+  inferObjective,
   normalizeAlgorithmSpec,
   normalizeIntentDraft,
   renderSpecForPrompt,
@@ -43,6 +44,27 @@ check(
 );
 check('形态与用途不占用提问', !emptyFields.includes('outputForm') && !emptyFields.includes('usage'), emptyFields.join(','));
 check('每个问题都给了「为什么要问」', emptyAssessment.questions.every((q) => q.why.trim().length > 10));
+
+// 目标兜底：用户开口问的事，问句本身就是目标。
+// 实测「我想在杭州开一家水果店，选哪个小区比较好」被模型判成空目标，系统于是反问
+// 「用一句话说明这次要回答什么问题」——用户明明已经问了，这一轮纯属白耗。
+// 兜底只做摘取、不改写：改写会引入用户没说的分析维度。
+const FRUIT = '我想在杭州开一家水果店，选哪个小区比较好';
+check('目标兜底 问句原话即目标', inferObjective(FRUIT) === FRUIT, String(inferObjective(FRUIT)));
+check('目标兜底 陈述式需求仍留给澄清', inferObjective('我想开一家水果店') === null, String(inferObjective('我想开一家水果店')));
+check('目标兜底 太短的问句不接管', inferObjective('好吗？') === null, String(inferObjective('好吗？')));
+check('目标兜底 疑问词不宽到误伤陈述', inferObjective('我什么都想要') === null, String(inferObjective('我什么都想要')));
+
+const fruitDraft = normalizeIntentDraft({ subject: { kind: null } }, FRUIT);
+check('目标兜底 模型漏抽时从原话补', fruitDraft.objective === FRUIT, String(fruitDraft.objective));
+const fruitAssessment = assessIntent(fruitDraft);
+check(
+  '目标兜底 不再白问一轮「要回答什么」',
+  !fruitAssessment.questions.some((q) => q.field === 'objective'),
+  fruitAssessment.questions.map((q) => q.field).join(','),
+);
+// 只管目标：对象粒度没给，该问还得问——兜底不能顺手替人把对象也定了。
+check('目标兜底 不越界替人定对象', fruitAssessment.questions.some((q) => q.field === 'subjectKind'));
 
 // 默认用途取最严口径。这条有代价也要认：未指定用途 + 个人对象 = 直接拒，
 // 系统不能因为「没人说明用途」就默认放行个人核查。
@@ -181,6 +203,11 @@ void (async () => {
   const vague = await extractIntent('帮我把这个东西处理一下');
   check('含糊问题不猜对象', vague.draft.subjectKind === null);
   check('含糊问题不猜形态', vague.draft.outputForm === null);
+
+  // 夹具路径与真实路径共用同一条兜底：否则同一条需求在两种模式下会问不同的问题。
+  const mockFruit = await extractIntent(FRUIT, { provider: 'mock' });
+  check('目标兜底 夹具模式同样补齐', mockFruit.draft.objective === FRUIT, String(mockFruit.draft.objective));
+  check('目标兜底 夹具模式仍不猜对象', mockFruit.draft.subjectKind === null);
 
   const intent = toIntentSpec(
     draft({ subjectKind: 'region', objective: '哪个地方外贸生意好做', outputForm: 'ranking', usage: 'internal-decision' }),

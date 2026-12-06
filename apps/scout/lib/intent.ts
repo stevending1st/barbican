@@ -7,7 +7,7 @@
  *
  *  两条路径都不填 usage：用途由人确认，模型连提议都只是 proposedUsage（界面高亮用）。
  */
-import { emptyDraft, normalizeIntentDraft, type IntentDraft } from '@barbican/shared';
+import { emptyDraft, inferObjective, normalizeIntentDraft, type IntentDraft } from '@barbican/shared';
 import { chatComplete, matchMockFixture, resolveLlm, type MockFixtureKey } from './llm';
 import type { LlmOverride } from './llm-config';
 
@@ -28,6 +28,9 @@ export const INTENT_SYSTEM_PROMPT = [
   '2. 用户没说要什么形态的结论，outputForm 给 null。',
   '3. usageGuess 只是你的推测，用于给用户一个默认选项；不要写进别的字段。',
   '4. objective 必须忠实于原话，不得扩展需求、不得加入用户没提的分析维度。',
+  '5. objective 是「要回答什么问题」。原话本身是问句时（含「哪个/多少/是否/怎么」或问号），',
+  '   就把这句问话原样放进 objective——不要改写成陈述，也不要因为「它不像一句总结」而给 null。',
+  '   只有原话完全没有提问意图（纯背景陈述，如「我是一家水果店老板」）时才给 null。',
 ].join('\n');
 
 /** mock：每个夹具一个「模型会怎么理解这句话」的答案。
@@ -71,7 +74,10 @@ export async function extractIntent(question: string, override?: LlmOverride): P
   const llm = resolveLlm(override);
   if (llm.provider === 'mock') {
     const partial = MOCK_INTENTS[matchMockFixture(question)](question);
-    return { ok: true, draft: { ...emptyDraft(question), ...partial } };
+    const draft = { ...emptyDraft(question), ...partial };
+    // 与真实路径同一条兜底：夹具没给目标时也从原话摘——夹具只服务演示，
+    // 不该比模型更保守，否则同一条需求在两种模式下会被问不同的问题。
+    return { ok: true, draft: { ...draft, objective: draft.objective ?? inferObjective(question) } };
   }
 
   try {
