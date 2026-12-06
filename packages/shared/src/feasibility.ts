@@ -316,6 +316,8 @@ export function assessFeasibility(input: AssessInput): FeasibilityVerdict {
     plans,
     probed,
     usageBasis: intent.usageSource ?? 'human',
+    usageScope: intent.usage,
+    ...(intent.usageSource === 'default' && intent.usagePolicyId ? { usagePolicyId: intent.usagePolicyId } : {}),
     ...(input.probedNote ? { probedNote: input.probedNote } : {}),
     ...(input.declarationNotes?.length ? { declarationNotes: input.declarationNotes } : {}),
   };

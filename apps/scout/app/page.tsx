@@ -22,7 +22,7 @@ import type { PipelineResult } from '@/lib/pipeline'; // type-only：不进客�
 import { StatusPanel, type TaskPhase } from './components/StatusPanel';
 import { CodePanel, type CodePanelView } from './components/CodePanel';
 import { ResultView } from './components/ResultView';
-import { ClarifyCard } from './components/ClarifyCard';
+import { ClarifyCard, type ClarifyPolicy } from './components/ClarifyCard';
 import { VerdictCard } from './components/VerdictCard';
 
 const { TextArea } = Input;
@@ -96,7 +96,7 @@ interface ChatItem {
   outcome?: TaskOutcome;
   timedOut?: boolean;
   /** FR-601：待澄清问题。有它时渲染问答卡——这是流程的一段，不是错误。 */
-  clarify?: { draft: IntentDraft; questions: ClarifyQuestion[] };
+  clarify?: { draft: IntentDraft; questions: ClarifyQuestion[]; policy: ClarifyPolicy };
   /** 命中 §1.4 能力边界：继续提问解决不了。 */
   compliance?: { reason: string; rule: string };
   /** FR-603：随结果返回的边界声明。 */
@@ -422,6 +422,7 @@ export default function Home() {
         <ClarifyCard
           draft={it.clarify.draft}
           questions={it.clarify.questions}
+          policy={it.clarify.policy}
           initial={pendingAnswers}
           disabled={busy}
           onSubmit={(answers) => void answerClarify(it.key, it.question ?? '', answers)}
@@ -438,9 +439,9 @@ export default function Home() {
             description={it.compliance.reason}
             style={{ marginBottom: 8 }}
           />
-          {/* 用途默认取最严口径（对外出证），个人对象会撞上 §1.4 硬拒。
-              必须留一条明确的放宽路径，否则「默认严」等于「个人对象永久不做」。
-              但放宽只能由人点：这次点击会作为 usage 来源进记录，系统不自己改。 */}
+          {/* 缺省用途由部署方策略决定（可能是对外出证，可能是内部决策）。个人对象撞上 §1.4
+              硬拒时，必须留一条明确的放宽路径，否则「缺省从严」等于「个人对象永久不做」。
+              但放宽只能由人点：这次点击会作为 usage 来源（human）进记录，系统不自己改。 */}
           <Button
             size="small"
             disabled={busy}

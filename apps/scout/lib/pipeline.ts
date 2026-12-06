@@ -12,6 +12,7 @@ import { randomUUID } from 'node:crypto';
 import {
   applyClarifyAnswers,
   assessIntent,
+  CLARIFY_FIELD_LABELS,
   describeIntent,
   renderSpecForPrompt,
   renderVerdictForPrompt,
@@ -23,6 +24,7 @@ import {
   type IntentDraft,
   type IntentSpec,
 } from '@barbican/shared';
+import { describePolicy, resolveIntentPolicy, type ResolvedIntentPolicy } from './intent-policy';
 import { generateCode, stripFences, resolveLlm } from './llm';
 import type { LlmOverride } from './llm-config';
 import { SYSTEM_PROMPT, buildUserPrompt, buildRetryPrompt } from './prompt';
@@ -47,10 +49,12 @@ export type PipelineStage =
  *  否则「未澄清」「不可行」和「生成失败」在类型上长得一样，前端就得靠猜。 */
 export type FailureStage = Exclude<PipelineStage, 'clarify' | 'compliance' | 'feasibility'>;
 
-/** 澄清请求：界面据此渲染反问卡；draft 原样带回，让人看见「系统目前理解成了什么」。 */
+/** 澄清请求：界面据此渲染反问卡；draft 原样带回，让人看见「系统目前理解成了什么」。
+ *  policy 一并带回：界面要靠它说明「用途按哪套口径评估」，而不是自己猜一个默认值写死。 */
 export interface ClarifyRequest {
   draft: IntentDraft;
   questions: ClarifyQuestion[];
+  policy: ResolvedIntentPolicy;
 }
 
 export type PipelineResult =
@@ -112,22 +116,29 @@ export async function runPipeline(
     draft = applied.draft;
   }
 
-  const assessment = assessIntent(draft);
+  // 每次请求重新解析：进程内的环境变量在启动时固定，但读一次存成模块常量会让
+  // 「改配置 → 行为不变」 silently 成立，而人以为改了。重新解析至少保证拿到的是当前值。
+  const policy = resolveIntentPolicy();
+  log(`用途策略：${describePolicy(policy)}`);
+  if (policy.warning) log(`⚠ ${policy.warning}`);
+
+  const assessment = assessIntent(draft, policy);
   if (assessment.rejection) {
     log(`意图命中能力边界（${assessment.rejection.rule}），终止：${assessment.rejection.detail}`);
     return { ok: false, stage: 'compliance', reason: assessment.rejection.detail, rule: assessment.rejection.rule };
   }
   if (!assessment.complete) {
+    const fields = assessment.questions.map((q) => CLARIFY_FIELD_LABELS[q.field]).join('、');
     log(`需求未澄清，反问 ${assessment.questions.length} 项：${assessment.questions.map((q) => q.field).join(', ')}`);
     return {
       ok: false,
       stage: 'clarify',
-      reason: '需求尚未澄清，需先确认判断对象、结论形态与用途',
-      clarify: { draft, questions: assessment.questions },
+      reason: `需求尚未澄清，需先确认${fields}`,
+      clarify: { draft, questions: assessment.questions, policy },
     };
   }
 
-  const intent = toIntentSpec(draft, `intent-${randomUUID()}`);
+  const intent = toIntentSpec(draft, `intent-${randomUUID()}`, policy);
   log(`意图已澄清 · ${describeIntent(intent)}`);
 
   // ---- 段 2：可行性裁决 ----

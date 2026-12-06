@@ -5,12 +5,15 @@
 // 运行：pnpm test（经 pnpm --filter @barbican/barbican exec tsx 调用）。
 import {
   applyClarifyAnswers,
+  ASK_USAGE_POLICY,
   assessIntent,
+  BALANCED_INTENT_POLICY,
   describeIntent,
   emptyDraft,
   normalizeAlgorithmSpec,
   normalizeIntentDraft,
   renderSpecForPrompt,
+  STRICT_INTENT_POLICY,
   toIntentSpec,
   type IntentDraft,
 } from '@barbican/shared';
@@ -28,7 +31,7 @@ const draft = (patch: Partial<IntentDraft> = {}): IntentDraft => ({ ...emptyDraf
 
 // ───────────────────────── 段 1：澄清闸 ─────────────────────────
 
-// 空草稿：只问两项——对象与目标。形态由系统按目标推定，用途取最严默认口径，
+// 空草稿：只问两项——对象与目标。形态由系统按目标推定，用途按缺省策略（代码缺省为最严），
 // 两者都不做成选择题：那是让用户替系统做需求分析，问出来的答案反而更差。
 const emptyAssessment = assessIntent(draft());
 const emptyFields = emptyAssessment.questions.map((q) => q.field);
@@ -66,6 +69,41 @@ check('推定 分级类目标 → classification', toIntentSpec(draft({ subjectK
 // 模型给了形态就用模型的，且来源标为 model（不能把模型判断说成系统推定）。
 const specFromModel = toIntentSpec(draft({ subjectKind: 'region', objective: '哪个地方好', outputForm: 'score' }), 'i4');
 check('模型给出形态时不覆盖、来源标 model', specFromModel.outputForm === 'score' && specFromModel.outputFormSource === 'model');
+
+// ───────── 用途策略：缺省口径由部署方配置，代码里只放可选项 ─────────
+// 这三条守的是同一件事：政策变了，行为必须跟着变——行为若不变，说明缺省值还是被写死的。
+const balancedPerson = assessIntent(
+  draft({ subjectKind: 'person', objective: '查某人有无涉诉', outputForm: 'verdict' }),
+  BALANCED_INTENT_POLICY,
+);
+check('常规口径：未指定用途 + 个人对象不再硬拒', balancedPerson.rejection === null);
+check('常规口径：个人对象仍需问对象/目标之外的事', balancedPerson.questions.every((q) => q.field !== 'usage'));
+
+const askAssessment = assessIntent(draft({ subjectKind: 'region', objective: '哪个地方生意好做' }), ASK_USAGE_POLICY);
+check('逐次确认策略：必须问用途', askAssessment.questions.some((q) => q.field === 'usage'), askAssessment.questions.map((q) => q.field).join(','));
+check(
+  '逐次确认策略：不替人补缺省',
+  (() => {
+    try {
+      toIntentSpec(draft({ subjectKind: 'region', objective: 'x' }), 'i-ask', ASK_USAGE_POLICY);
+      return false;
+    } catch {
+      return true;
+    }
+  })(),
+);
+
+const balancedSpec = toIntentSpec(draft({ subjectKind: 'region', objective: '哪个地方生意好做' }), 'i-bal', BALANCED_INTENT_POLICY);
+check(
+  '常规口径：缺省用途为内部决策且记录策略 id',
+  balancedSpec.usage === 'internal-decision' && balancedSpec.usageSource === 'default' && balancedSpec.usagePolicyId === 'balanced',
+  `${balancedSpec.usage}/${balancedSpec.usageSource}/${balancedSpec.usagePolicyId}`,
+);
+check(
+  '人明确指定用途时不记策略 id',
+  toIntentSpec(draft({ subjectKind: 'region', objective: 'x', usage: 'demonstration' }), 'i-h', STRICT_INTENT_POLICY).usagePolicyId === undefined,
+);
+check('策略标签可用于回显', STRICT_INTENT_POLICY.label.includes('对外出证') && ASK_USAGE_POLICY.defaultUsage === null);
 
 // 模型给的 usage 绝不能生效——这是 FR-601 的硬要求。
 const fromModel = normalizeIntentDraft({ subject: { kind: 'person' }, outputForm: 'verdict', usage: 'external-attestation' }, '查某人有无犯罪记录');

@@ -43,10 +43,13 @@ export interface IntentSpec {
   objective: string;
   outputForm: OutputForm;
   usage: UsageScope;
-  /** usage 的来源：human=人明确指定；default=系统按最严口径取默认值。
+  /** usage 的来源：human=人明确指定；default=按部署方配置的策略取缺省值。
    *  必须与取值一起留档——否则事后看记录分不清「他选了出证」还是「没人选，系统按出证算的」，
    *  这两件事在责任归属上完全不同。 */
   usageSource?: 'human' | 'default';
+  /** 缺省用途来自哪套策略（如 strict / balanced）。仅 usageSource='default' 时有值：
+   *  策略是可改的配置，不记 id 就无法回答「当时按什么口径判的」。 */
+  usagePolicyId?: string;
   /** outputForm 的来源：model=模型给出；inferred=模型未给，系统按目标推定。 */
   outputFormSource?: 'model' | 'inferred';
   /** 用户明示的约束（时间窗、地区、口径等）。 */
@@ -161,10 +164,15 @@ export interface FeasibilityVerdict {
    *  它可能一次给 9 个方案、给重名方案、或忘写「能算出什么」。这些若静默修掉，
    *  用户会以为「我说的都评估过了」——所以每条改动都要跟着裁决回到界面。 */
   declarationNotes?: string[];
-  /** 合规风险分是按哪个用途算出来的：human=人明确指定；default=系统默认的最严口径（对外出证）。
-   *  必须随裁决一起给出——默认口径会把风险分推到接近满分，不说明来源，读的人会以为
-   *  「这份数据本身很危险」，而事实只是「没人说明用途，系统按最坏的用途算」。 */
+  /** 合规风险分是按哪个用途算出来的：human=人明确指定；default=按部署方策略取缺省。
+   *  必须随裁决一起给出——缺省口径可能把风险分推到接近满分，不说明来源，读的人会以为
+   *  「这份数据本身很危险」，而事实只是「没人说明用途，系统按假定口径算」。 */
   usageBasis?: 'human' | 'default';
+  /** 实际用于计算合规风险的用途。裁决卡要指名道姓地说清「按哪一档算的」，
+   *  只说「缺省口径」等于让人回澄清卡里找。 */
+  usageScope?: UsageScope;
+  /** 缺省用途来自哪套策略，仅 usageBasis='default' 时有值。 */
+  usagePolicyId?: string;
 }
 
 // ───────────────────────────── 段 3：算法规格 ─────────────────────────────

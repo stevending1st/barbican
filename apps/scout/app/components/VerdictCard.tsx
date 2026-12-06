@@ -9,7 +9,7 @@
  *  探针没跑成时显示「未裁决」而不是「可行」：与出口侧「空结果≠核对通过」同一条原则，
  *  不把「不知道」说成「可以」。 */
 import { Alert, Tag, Tooltip } from 'antd';
-import type { FeasibilityVerdict, PlanAssessment } from '@barbican/shared';
+import { USAGE_SCOPE_LABELS, type FeasibilityVerdict, type PlanAssessment } from '@barbican/shared';
 
 const DECISION_STYLE: Record<
   FeasibilityVerdict['decision'],
@@ -119,8 +119,10 @@ export function VerdictCard({ verdict }: { verdict: FeasibilityVerdict }) {
 
       {verdict.usageBasis === 'default' ? (
         <div style={{ marginTop: 8, fontSize: 12, color: 'var(--color-warning-text, #ad6800)' }}>
-          合规风险按<strong>默认最严口径（对外出证）</strong>计算——分数高是默认假定的结果，不代表数据本身有问题。
-          本次用途未经你指定，因此这份结论不得直接用于对外出证；若实际仅作内部参考，明确用途后重评。
+          合规风险按<strong>策略缺省口径</strong>
+          {verdict.usageScope ? `（${USAGE_SCOPE_LABELS[verdict.usageScope].label}）` : ''}
+          计算，本轮用途未经你指定——分数反映的是缺省假定，不代表数据本身有问题。
+          这份结论的合规前提是「未指定用途」，不得直接当作对外的定论；需要按具体用途评估时，明确用途后重评。
         </div>
       ) : null}
 

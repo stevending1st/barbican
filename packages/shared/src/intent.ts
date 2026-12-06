@@ -81,6 +81,15 @@ export function emptyDraft(raw: string): IntentDraft {
 /** 反问项。field 是稳定标识，前端据此把答案回填到对应字段。 */
 export type ClarifyField = 'subjectKind' | 'identityFactors' | 'objective' | 'outputForm' | 'usage';
 
+/** 字段 → 人话。用于「需先确认哪些事」这类摘要，避免把字段名直接抛给用户。 */
+export const CLARIFY_FIELD_LABELS: Record<ClarifyField, string> = {
+  subjectKind: '判断对象',
+  identityFactors: '关联标识',
+  objective: '要回答的问题',
+  outputForm: '结论形态',
+  usage: '用途',
+};
+
 export interface ClarifyOption {
   value: string;
   label: string;
@@ -179,15 +188,47 @@ export function checkIntentCompliance(draft: Pick<IntentDraft, 'subjectKind' | '
 const needsIdentityFactors = (kind: SubjectKind | null): boolean =>
   kind === 'person' || kind === 'organization';
 
-/** 用途的默认口径：**对外出证**，即最严的那一档。
+/** 意图策略：决定「用途没指定时怎么办」。
  *
- *  为什么默认取最严而不是「内部决策」：用途决定合规边界与责任归属，若默认取宽松档，
- *  等于系统替人把风险调低了——一个人拿着结论去对外出证时，记录上写着「内部决策」，
- *  合规评估就此失真，且无法追溯。默认取严，需要放宽的人必须明确改，改动作本身留痕。
+ *  这里刻意不写死一个默认值。默认用途决定的是合规边界与责任归属——它属于部署方的
+ *  风险判断，不是代码该替部署方做的决定。写死在代码里只有两种结果：要么系统替人把
+ *  风险调低了（默认内部决策，人拿去出证时记录上写着「内部决策」），要么把「个人对象
+ *  一律不做」硬编进产品（默认对外出证 + §1.4 硬拒）。两者都不该由这一段代码单方面决定。
  *
- *  代价要认：默认出证 + 个人对象 = 直接硬拒（§1.4）。这是刻意的——个人核查出证平台不做，
- *  不能因为「没人说明用途」就默认放行。 */
-export const DEFAULT_USAGE: UsageScope = 'external-attestation';
+ *  故本文件只提供**可选项**与**判定规则**，选哪一套由调用方注入（见 scout/lib/intent-policy.ts）。
+ *  无论选哪套，「来源必须自报」不变：`usageSource` 让事后能分清「他选的」与「按策略默认的」。 */
+export interface IntentPolicy {
+  /** 稳定标识，写进记录，事后可查「当时按哪套策略判的」。 */
+  id: string;
+  /** 未指定用途时采用的缺省口径；`null` = 不设缺省，每次都问人。 */
+  defaultUsage: UsageScope | null;
+  /** 人话说明，界面与留痕共用。 */
+  label: string;
+}
+
+/** 最严：未指定时按「对外出证」评估。代价是个人对象直接撞 §1.4 硬拒。 */
+export const STRICT_INTENT_POLICY: IntentPolicy = {
+  id: 'strict',
+  defaultUsage: 'external-attestation',
+  label: '最严口径（未指定时按对外出证评估）',
+};
+
+/** 常规：未指定时按「内部决策参考」评估，个人 + 出证仍由人显式选择才触发硬拒。 */
+export const BALANCED_INTENT_POLICY: IntentPolicy = {
+  id: 'balanced',
+  defaultUsage: 'internal-decision',
+  label: '常规口径（未指定时按内部决策参考评估）',
+};
+
+/** 逐次确认：不设缺省，用途每次都问人。最保守的是「不替人决定」，而不是「替人决定从严」。 */
+export const ASK_USAGE_POLICY: IntentPolicy = {
+  id: 'ask',
+  defaultUsage: null,
+  label: '逐次确认（用途每次由人指定）',
+};
+
+/** 代码里的缺省策略。**不是最终生效值**——生效值由部署方配置注入；未配置时才落到这里。 */
+export const FALLBACK_INTENT_POLICY: IntentPolicy = STRICT_INTENT_POLICY;
 
 /** 结论形态：模型没给时由系统推定。形态是技术判断（数据怎么组装），不是用户意图，
  *  不该反过来问用户「你要排名还是判定」。推错代价低——结果页一眼能看出是名单还是排名，
@@ -205,13 +246,16 @@ export function inferOutputForm(draft: Pick<IntentDraft, 'objective' | 'subjectK
 }
 
 /** 判定草稿是否已澄清，并把缺的变成问题。
- *  只问「只有用户知道」的两件事：对象粒度、要回答什么。形态由系统推定，用途取最严默认——
- *  把这两项也做成问题，等于让用户替系统做需求分析，问出来的答案反而更差。 */
-export function assessIntent(draft: IntentDraft): IntentAssessment {
-  // 合规判定用生效用途（含默认值）：默认出证时，个人对象在提问之前就该被拒——
+ *  只问「只有用户知道」的两件事：对象粒度、要回答什么。形态由系统推定；用途则取决于策略——
+ *  设了缺省就不问（缺省值自报来源），没设缺省就必须问（策略为 ASK_USAGE_POLICY）。 */
+export function assessIntent(draft: IntentDraft, policy: IntentPolicy = FALLBACK_INTENT_POLICY): IntentAssessment {
+  // 合规判定用生效用途：设了缺省时，个人对象在提问之前就该被拒——
   // 若等到人「确认用途」才判，系统会先陪他走完一轮问答再拒绝，多此一举且误导。
-  const effectiveUsage = draft.usage ?? DEFAULT_USAGE;
-  const rejection = checkIntentCompliance({ subjectKind: draft.subjectKind, usage: effectiveUsage });
+  // 没设缺省时无从判定，必须先问出用途再判。
+  const effectiveUsage = draft.usage ?? policy.defaultUsage;
+  const rejection = effectiveUsage
+    ? checkIntentCompliance({ subjectKind: draft.subjectKind, usage: effectiveUsage })
+    : null;
   if (rejection) return { complete: false, questions: [], rejection };
 
   const questions: ClarifyQuestion[] = [];
@@ -252,8 +296,19 @@ export function assessIntent(draft: IntentDraft): IntentAssessment {
     });
   }
 
-  // outputForm 与 usage 不再提问：前者是技术判断（由 inferOutputForm 推定并标注来源），
-  // 后者取最严默认值（DEFAULT_USAGE）并在结果页复述口径。两者都可事后在记录里查到来源。
+  // outputForm 不再提问：那是技术判断（由 inferOutputForm 推定并标注来源），
+  // 让用户先选「排名还是判定」等于把需求分析推回给他。
+  //
+  // usage 只在「策略没给缺省」时问：既然部署方选择不设缺省，就必须由人逐次指定，
+  // 不能由代码临时猜一个补上——那等于绕过策略。
+  if (!draft.usage && policy.defaultUsage === null) {
+    questions.push({
+      field: 'usage',
+      ask: '这份结论的用途是什么？',
+      why: '当前策略不设缺省用途，必须由你指定：它决定合规边界与责任归属，系统不替你决定，也不能由模型推断。',
+      options: USAGE_SCOPES.map((u) => ({ value: u, label: USAGE_SCOPE_LABELS[u].label, hint: USAGE_SCOPE_LABELS[u].hint })),
+    });
+  }
 
   return { complete: questions.length === 0, questions, rejection };
 }
@@ -299,11 +354,11 @@ export function applyClarifyAnswers(
 }
 
 /** 草稿 → 正式意图规格。
- *  硬性字段（对象粒度、目标）缺了就是调用方的错，抛错而不是静默补——那会制造「已澄清」的假象。
- *  形态与用途则允许兜底，但**必须留下来源标记**：用途兜底取最严口径，形态兜底按目标推定，
- *  两者都可能在事后被追问「谁定的」，答不上来就等于默认值黑箱。 */
-export function toIntentSpec(draft: IntentDraft, id: string): IntentSpec {
-  if (!draft.subjectKind || !draft.objective) {
+ *  硬性字段（对象粒度、目标、用途）缺了就是调用方的错，抛错而不是静默补——那会制造「已澄清」的假象。
+ *  用途可由策略缺省，但**必须留下来源标记**：事后被追问「谁定的用途」，答不上来就等于默认值黑箱。 */
+export function toIntentSpec(draft: IntentDraft, id: string, policy: IntentPolicy = FALLBACK_INTENT_POLICY): IntentSpec {
+  const usage = draft.usage ?? policy.defaultUsage;
+  if (!draft.subjectKind || !draft.objective || !usage) {
     throw new Error('意图未澄清，不得转为 IntentSpec');
   }
   return {
@@ -313,8 +368,9 @@ export function toIntentSpec(draft: IntentDraft, id: string): IntentSpec {
     objective: draft.objective,
     outputForm: draft.outputForm ?? inferOutputForm(draft),
     outputFormSource: draft.outputForm ? 'model' : 'inferred',
-    usage: draft.usage ?? DEFAULT_USAGE,
+    usage,
     usageSource: draft.usage ? 'human' : 'default',
+    usagePolicyId: draft.usage ? undefined : policy.id,
     constraints: draft.constraints,
   };
 }
@@ -325,8 +381,10 @@ export function describeIntent(intent: IntentSpec): string {
   const subject = SUBJECT_KIND_LABELS[intent.subject.kind].label;
   const form = OUTPUT_FORM_LABELS[intent.outputForm].label;
   const usage = USAGE_SCOPE_LABELS[intent.usage].label;
-  // 兜底值必须自报来源：默认取的是最严口径（对外出证），不说明会让人误以为系统认定他要出证。
-  const usageNote = intent.usageSource === 'default' ? '（默认最严口径，非本人指定）' : '';
+  // 缺省值必须自报来源：不说明会让人误以为系统认定他要出证。策略 id 一并带上，
+  // 因为缺省值随配置变，只写「默认」答不出「按哪套策略的默认」。
+  const usageNote =
+    intent.usageSource === 'default' ? `（未指定，按策略 ${intent.usagePolicyId ?? 'unknown'} 取缺省）` : '';
   const formNote = intent.outputFormSource === 'inferred' ? '（系统推定）' : '';
   const factors = intent.subject.identityFactors.length ? `（标识：${intent.subject.identityFactors.join(' / ')}）` : '';
   return `对象：${subject}${factors} ｜ 结论：${form}${formNote} ｜ 用途：${usage}${usageNote} ｜ 目标：${intent.objective}`;
