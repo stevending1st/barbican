@@ -1,0 +1,154 @@
+// 段 1/段 3 单测：意图澄清闸与算法规格（FR-601/603）。
+// 重点不在「能生成」，而在三处不变量：
+//   ① 用途只能由人给，模型给的一律不生效；② 缺字段即反问，绝不替用户补默认值；
+//   ③ 规格必须有 caveats——没有边界声明的规格会让调用方把「没查到」当成「不存在」。
+// 运行：pnpm test（经 pnpm --filter @barbican/barbican exec tsx 调用）。
+import {
+  applyClarifyAnswers,
+  assessIntent,
+  describeIntent,
+  emptyDraft,
+  normalizeAlgorithmSpec,
+  normalizeIntentDraft,
+  renderSpecForPrompt,
+  toIntentSpec,
+  type IntentDraft,
+} from '@barbican/shared';
+import { extractIntent } from '../apps/scout/lib/intent.ts';
+import { generateSpec } from '../apps/scout/lib/spec.ts';
+
+let pass = 0;
+const failures: string[] = [];
+const check = (name: string, condition: boolean, detail?: string): void => {
+  if (condition) pass += 1;
+  else failures.push(detail ? `${name} —— ${detail}` : name);
+};
+
+const draft = (patch: Partial<IntentDraft> = {}): IntentDraft => ({ ...emptyDraft('测试问题'), ...patch });
+
+// ───────────────────────── 段 1：澄清闸 ─────────────────────────
+
+// 空草稿：必须四项待澄清（身份因子不触发——对象都还不知道）。
+const emptyAssessment = assessIntent(draft());
+const emptyFields = emptyAssessment.questions.map((q) => q.field);
+check('空草稿判定为未澄清', !emptyAssessment.complete);
+check(
+  '空草稿问对象/目标/形态/用途四项',
+  ['subjectKind', 'objective', 'outputForm', 'usage'].every((f) => emptyFields.includes(f)) && emptyFields.length === 4,
+  emptyFields.join(','),
+);
+check('每个问题都给了「为什么要问」', emptyAssessment.questions.every((q) => q.why.trim().length > 10));
+
+// 模型给的 usage 绝不能生效——这是 FR-601 的硬要求。
+const fromModel = normalizeIntentDraft({ subject: { kind: 'person' }, outputForm: 'verdict', usage: 'external-attestation' }, '查某人有无犯罪记录');
+check('模型给的 usage 不写入草稿', fromModel.usage === null);
+check('模型给的 usage 保留为待确认提议', fromModel.proposedUsage === 'external-attestation');
+
+// §1.4 能力边界：对外出证 + 个人 = 个体核查出证，直接不做。
+const rejected = assessIntent(draft({ subjectKind: 'person', usage: 'external-attestation', objective: '出无犯罪记录证明', outputForm: 'verdict' }));
+check('对外出证 + 个人触发拒绝', rejected.rejection !== null, JSON.stringify(rejected.rejection));
+check('拒绝时不继续提问（问也解决不了）', rejected.questions.length === 0);
+
+// 个体对象必须有身份因子，否则数据无法关联到人。
+const personNoKey = assessIntent(draft({ subjectKind: 'person', objective: 'x', outputForm: 'verdict', usage: 'internal-decision' }));
+check('个人对象缺身份因子要问', personNoKey.questions.some((q) => q.field === 'identityFactors'));
+const regionNoKey = assessIntent(draft({ subjectKind: 'region', objective: 'x', outputForm: 'ranking', usage: 'internal-decision' }));
+check('地区对象不要求身份因子', regionNoKey.complete, regionNoKey.questions.map((q) => q.field).join(','));
+
+// 回答回填：非法值直接拒，不做最近似匹配。
+const badAnswer = applyClarifyAnswers(draft(), [{ field: 'outputForm', values: ['随便'] }]);
+check('非法枚举值被拒', !badAnswer.ok);
+const switched = applyClarifyAnswers(draft({ subjectKind: 'person', identityFactors: ['id_card'] }), [{ field: 'subjectKind', values: ['region'] }]);
+check('换粒度后旧身份因子被清空', switched.ok && switched.draft.identityFactors.length === 0);
+
+// 答全 → 转为正式规格；未答全 → 转换必须抛错。
+const fullDraft: IntentDraft = draft({ subjectKind: 'region', objective: '看哪省进出口规模最大', outputForm: 'ranking', usage: 'demonstration' });
+check('答全后判定为已澄清', assessIntent(fullDraft).complete);
+const spec1 = toIntentSpec(fullDraft, 'intent-1');
+check('意图规格字段完整', spec1.subject.kind === 'region' && spec1.usage === 'demonstration' && spec1.id === 'intent-1');
+check('描述句含对象与用途', describeIntent(spec1).includes('地区') && describeIntent(spec1).includes('演示'));
+let threw = false;
+try {
+  toIntentSpec(draft(), 'intent-x');
+} catch {
+  threw = true;
+}
+check('未澄清不得转为 IntentSpec', threw);
+
+// ───────────────────────── 段 3：算法规格 ─────────────────────────
+
+const goodSpec = {
+  inputs: [{ name: 'topN', type: 'number', required: false, description: '前 N 名' }],
+  steps: [
+    { order: 2, action: '按指标排序', target: '聚合结果' },
+    { order: 1, action: '按地区聚合', target: 'gov_resources' },
+  ],
+  rules: [{ when: '某方案字段齐备', then: '记为可落地', basis: '字段清单是直接证据' }],
+  outputSchema: [{ name: '地区', type: 'string', description: '省级行政区' }],
+  caveats: ['只覆盖目录元数据，不含业务记录'],
+};
+const normalized = normalizeAlgorithmSpec(goodSpec, { id: 'spec-1', intentId: 'intent-1' });
+check('合法规格通过校验', normalized.ok);
+check('步骤按 order 排序', normalized.ok && normalized.spec.steps[0].action === '按地区聚合');
+
+const noCaveats = normalizeAlgorithmSpec({ ...goodSpec, caveats: [] }, { id: 's', intentId: 'i' });
+check('caveats 为空即拒（边界声明不可省）', !noCaveats.ok, noCaveats.ok ? '' : noCaveats.reason);
+const noSteps = normalizeAlgorithmSpec({ ...goodSpec, steps: [] }, { id: 's', intentId: 'i' });
+check('steps 为空即拒', !noSteps.ok);
+const badType = normalizeAlgorithmSpec({ ...goodSpec, inputs: [{ name: 'a', type: 'object', required: true, description: '' }] }, { id: 's', intentId: 'i' });
+check('参数类型非法即拒', !badType.ok);
+
+if (normalized.ok) {
+  const block = renderSpecForPrompt(normalized.spec);
+  check('提示词块含步骤与边界声明', block.includes('按地区聚合') && block.includes('只覆盖目录元数据'));
+  check('提示词块明确「不得增加逻辑」', block.includes('不得增加') || block.includes('只允许逐条翻译'));
+}
+
+// ───────────────────────── mock 通路：抽取与规格 ─────────────────────────
+
+void (async () => {
+  const cityExtract = await extractIntent('统计各城市用户数量分布');
+  check('mock 抽取识别地区对象', cityExtract.ok && cityExtract.draft.subjectKind === 'region');
+  check('mock 抽取识别排序形态', cityExtract.draft.outputForm === 'ranking');
+  check('mock 抽取不填用途', cityExtract.draft.usage === null);
+  check('mock 抽取后仍需确认用途', !assessIntent(cityExtract.draft).complete);
+
+  const vague = await extractIntent('帮我把这个东西处理一下');
+  check('含糊问题不猜对象', vague.draft.subjectKind === null);
+  check('含糊问题不猜形态', vague.draft.outputForm === null);
+
+  const intent = toIntentSpec(
+    draft({ subjectKind: 'region', objective: '哪个地方外贸生意好做', outputForm: 'ranking', usage: 'internal-decision' }),
+    'intent-demo',
+  );
+  const exported = await generateSpec('我是进口商，哪个地方的生意好做？我能用这些数据算出什么？', intent, 'spec-demo');
+  check('mock 规格生成成功', exported.ok && exported.spec !== null, exported.reason ?? '');
+  if (exported.spec) {
+    const cols = exported.spec.outputSchema.map((f) => f.name);
+    // 规格必须与夹具代码实际产出的列一致，否则演示里会出现「规格写 A、代码算 B」。
+    check('规格输出列与方案矩阵夹具一致', ['方案', '可落地', '最佳地区', '核心数据', '缺口'].every((c) => cols.includes(c)), cols.join(','));
+    check('规格至少一条判定规则', exported.spec.rules.length >= 1);
+    check('规格边界声明非空', exported.spec.caveats.length >= 2);
+    check('边界声明写明口径限制', exported.spec.caveats.some((c) => c.includes('目录')));
+  }
+
+  // 个人 + 内部决策：必须自动补一条「不得对外出证」，这句是日后追责时的尽责证据。
+  const personIntent = toIntentSpec(
+    draft({ subjectKind: 'person', identityFactors: ['id_card'], objective: '筛选高风险个体', outputForm: 'verdict', usage: 'internal-decision' }),
+    'intent-person',
+  );
+  const personSpec = await generateSpec('按身份证筛出风险个体', personIntent, 'spec-person');
+  check(
+    '个人 + 内部决策自动补出证禁令',
+    personSpec.ok && personSpec.spec!.caveats.some((c) => c.includes('不得作为对外证明')),
+    personSpec.ok ? personSpec.spec!.caveats.join(' | ') : personSpec.reason,
+  );
+  check(
+    '每条规格都声明「依据用户原话推导」',
+    personSpec.ok && personSpec.spec!.caveats.some((c) => c.includes('用户原话')),
+  );
+
+  for (const f of failures) console.log('✗', f);
+  console.log(`段 1/3 意图与规格：${pass}/${pass + failures.length} 通过`);
+  process.exit(failures.length > 0 ? 1 : 0);
+})();

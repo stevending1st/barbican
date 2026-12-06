@@ -1,0 +1,396 @@
+/** 段 1（意图规格）与段 3（算法规格）的**落库前校验与反问生成**。
+ *
+ *  这两段与前后的关键差别：它们的输入来自模型（自然语言 → 结构化），而模型输出必须按
+ *  不可信输入处理——不能 `as IntentSpec` 一句断言就往下走。所以本文件只做三件事：
+ *  严格校验、判定缺什么、把缺的变成能问出口的问题。
+ *
+ *  `usage`（用途）不在本文件推断，也不允许模型填写：它决定合规边界与责任归属，只能由人确认。
+ *  模型可以给 proposedUsage 供界面高亮，但绝不写入 usage——这条是 FR-601 的硬要求。
+ *
+ *  纯逻辑：无 LLM、无 IO、无副作用，可在客户端与测试里直接引用。 */
+
+import {
+  OUTPUT_FORMS,
+  SUBJECT_KINDS,
+  USAGE_SCOPES,
+  type AlgorithmSpec,
+  type IntentSpec,
+  type OutputForm,
+  type ParamSpec,
+  type SchemaField,
+  type SubjectKind,
+  type UsageScope,
+} from './pipeline.js';
+
+// ───────────────────────────── 标签（界面与反问共用） ─────────────────────────────
+
+export const SUBJECT_KIND_LABELS: Record<SubjectKind, { label: string; hint: string }> = {
+  person: { label: '个人', hint: '针对某个具体自然人的判断' },
+  organization: { label: '企业 / 机构', hint: '针对某个法人或组织主体' },
+  region: { label: '地区 / 行业', hint: '聚合层面，不落到具体主体' },
+  event: { label: '事件', hint: '如某次事故、某笔交易' },
+  other: { label: '其他', hint: '无法归入上述任一粒度' },
+};
+
+export const OUTPUT_FORM_LABELS: Record<OutputForm, { label: string; hint: string }> = {
+  verdict: { label: '判定', hint: '回答「有 / 没有」「是 / 否」' },
+  score: { label: '打分', hint: '给出分值或风险等级' },
+  ranking: { label: '排序 / 对比', hint: '给出位次或横向比较' },
+  classification: { label: '归类', hint: '把对象分到若干类别' },
+  'record-set': { label: '明细清单', hint: '列出符合条件的记录' },
+};
+
+export const USAGE_SCOPE_LABELS: Record<UsageScope, { label: string; hint: string }> = {
+  'internal-decision': { label: '内部决策参考', hint: '需授权与留痕，结论不对外出证' },
+  'external-attestation': { label: '对外出证', hint: '法定出证主体受限，平台通常只能做前置筛查' },
+  demonstration: { label: '架构演示', hint: '结论须标注为演示产物' },
+};
+
+// ───────────────────────────── 段 1：意图草稿 ─────────────────────────────
+
+/** 段 1 的**未完成态**。与 IntentSpec 并列而非复用，是为了让「缺字段」在类型上可见：
+ *  IntentSpec 的字段非空即代表已澄清，任何空值都只能存在于草稿里。 */
+export interface IntentDraft {
+  /** 用户原话，留档用，不参与解析。 */
+  raw: string;
+  subjectKind: SubjectKind | null;
+  identityFactors: string[];
+  objective: string | null;
+  outputForm: OutputForm | null;
+  /** 人工确认的用途。**模型永远不许写这里**。 */
+  usage: UsageScope | null;
+  /** 模型提议的用途：仅用于界面高亮，未确认前不生效。 */
+  proposedUsage: UsageScope | null;
+  constraints: string[];
+}
+
+export function emptyDraft(raw: string): IntentDraft {
+  return {
+    raw,
+    subjectKind: null,
+    identityFactors: [],
+    objective: null,
+    outputForm: null,
+    usage: null,
+    proposedUsage: null,
+    constraints: [],
+  };
+}
+
+/** 反问项。field 是稳定标识，前端据此把答案回填到对应字段。 */
+export type ClarifyField = 'subjectKind' | 'identityFactors' | 'objective' | 'outputForm' | 'usage';
+
+export interface ClarifyOption {
+  value: string;
+  label: string;
+  hint?: string;
+}
+
+export interface ClarifyQuestion {
+  field: ClarifyField;
+  ask: string;
+  /** 为什么要问。不是客套话——不给理由的反问会让人随便点一个，等于没确认。 */
+  why: string;
+  /** 供选择的候选项；不给则要求自由输入。 */
+  options?: ClarifyOption[];
+}
+
+export interface ClarifyAnswer {
+  field: ClarifyField;
+  /** 单值字段取第一个；identityFactors 取全部。 */
+  values: string[];
+}
+
+export interface ComplianceRejection {
+  rule: string;
+  detail: string;
+}
+
+export interface IntentAssessment {
+  complete: boolean;
+  /** 需要人回答的问题，按「先定对象、后定用途」排序。 */
+  questions: ClarifyQuestion[];
+  /** 命中 §1.4 能力边界时给出，此时 questions 为空——拒绝不靠继续提问解决。 */
+  rejection: ComplianceRejection | null;
+}
+
+const isSubjectKind = (v: unknown): v is SubjectKind =>
+  typeof v === 'string' && (SUBJECT_KINDS as readonly string[]).includes(v);
+const isOutputForm = (v: unknown): v is OutputForm =>
+  typeof v === 'string' && (OUTPUT_FORMS as readonly string[]).includes(v);
+const isUsageScope = (v: unknown): v is UsageScope =>
+  typeof v === 'string' && (USAGE_SCOPES as readonly string[]).includes(v);
+
+const cleanString = (v: unknown, max = 400): string | null => {
+  if (typeof v !== 'string') return null;
+  const t = v.trim();
+  return t === '' ? null : t.slice(0, max);
+};
+
+const cleanStringList = (v: unknown, maxItems = 12, maxLen = 160): string[] => {
+  if (!Array.isArray(v)) return [];
+  return v
+    .filter((x): x is string => typeof x === 'string')
+    .map((x) => x.trim().slice(0, maxLen))
+    .filter((x) => x !== '')
+    .slice(0, maxItems);
+};
+
+/** 把模型返回的 JSON（unknown）收成草稿。
+ *  两处刻意保守：不认识的值一律丢弃（不猜最近似项）；usage 只进 proposedUsage。 */
+export function normalizeIntentDraft(raw: unknown, question: string): IntentDraft {
+  const src = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const subject = (src.subject && typeof src.subject === 'object' ? src.subject : {}) as Record<string, unknown>;
+  const subjectKind = isSubjectKind(subject.kind) ? subject.kind : isSubjectKind(src.subjectKind) ? src.subjectKind : null;
+  const outputFormRaw = src.outputForm ?? src.output_form;
+  const usageRaw = src.usage ?? src.usageGuess ?? src.usage_guess;
+  return {
+    raw: question,
+    subjectKind,
+    identityFactors: cleanStringList(subject.identityFactors ?? src.identityFactors, 6, 40),
+    objective: cleanString(src.objective, 300),
+    outputForm: isOutputForm(outputFormRaw) ? outputFormRaw : null,
+    usage: null, // 铁律：模型不能替人决定用途
+    proposedUsage: isUsageScope(usageRaw) ? usageRaw : null,
+    constraints: cleanStringList(src.constraints),
+  };
+}
+
+/** 合规硬拒（§1.4 能力边界）：对外出证 + 个体对象 = 个体核查出证，直接不做。
+ *  这条在可行性裁决之前判定——它是「不做」，不是「做不了」，不能被数据条件推翻。 */
+export function checkIntentCompliance(draft: Pick<IntentDraft, 'subjectKind' | 'usage'>): ComplianceRejection | null {
+  if (draft.usage === 'external-attestation' && draft.subjectKind === 'person') {
+    return {
+      rule: '§1.4 不做出证',
+      detail:
+        '对外出证针对个人时属于个体核查出证（如无犯罪记录证明），法定出证主体另有其人，平台不做，也不以「内部使用」为名绕道。请改为内部决策参考，或提供由有权机关出具的结论再由本系统做数据侧佐证。',
+    };
+  }
+  return null;
+}
+
+/** 派生：个体级对象才要求身份因子。地区/事件类聚合没有个体主键也讲得通。 */
+const needsIdentityFactors = (kind: SubjectKind | null): boolean =>
+  kind === 'person' || kind === 'organization';
+
+/** 判定草稿是否已澄清，并把缺的变成问题。 */
+export function assessIntent(draft: IntentDraft): IntentAssessment {
+  const rejection = checkIntentCompliance(draft);
+  if (rejection) return { complete: false, questions: [], rejection };
+
+  const questions: ClarifyQuestion[] = [];
+
+  if (!draft.subjectKind) {
+    questions.push({
+      field: 'subjectKind',
+      ask: '这次判断的对象是什么粒度？',
+      why: '粒度决定要不要个体标识、能否关联到具体主体，也直接决定合规边界。选错会让后面的数据评估失去意义。',
+      options: SUBJECT_KINDS.map((k) => ({ value: k, label: SUBJECT_KIND_LABELS[k].label, hint: SUBJECT_KIND_LABELS[k].hint })),
+    });
+  }
+
+  if (needsIdentityFactors(draft.subjectKind) && draft.identityFactors.length === 0) {
+    const person = draft.subjectKind === 'person';
+    questions.push({
+      field: 'identityFactors',
+      ask: person ? '用哪些身份因子把记录关联到人？' : '用哪些标识把记录关联到主体？',
+      why: '没有个体级主键，数据再大也无法落到具体对象——可行性裁决会直接判为做不了。',
+      options: person
+        ? [
+            { value: 'id_card', label: '身份证号', hint: '最强关联键，通常需申请授权' },
+            { value: 'name', label: '姓名', hint: '重名率高，通常需与其他因子组合' },
+            { value: 'phone', label: '手机号', hint: '覆盖面取决于数据源' },
+          ]
+        : [
+            { value: 'uscc', label: '统一社会信用代码', hint: '企业唯一标识' },
+            { value: 'org_name', label: '企业名称', hint: '存在简称与变更问题' },
+          ],
+    });
+  }
+
+  if (!draft.objective) {
+    questions.push({
+      field: 'objective',
+      ask: '用一句话说明这次要回答什么问题？',
+      why: '目标不清就无法判断数据够不够用，也无法在事后核对结论是否越界。',
+    });
+  }
+
+  if (!draft.outputForm) {
+    questions.push({
+      field: 'outputForm',
+      ask: '你要的结论是什么形态？',
+      why: '结论形态决定数据怎么组装：排序要聚合，判定要规则，明细要主键。选错会得到一堆无法使用的数字。',
+      options: OUTPUT_FORMS.map((f) => ({ value: f, label: OUTPUT_FORM_LABELS[f].label, hint: OUTPUT_FORM_LABELS[f].hint })),
+    });
+  }
+
+  // 用途永远要问，即使模型已经猜了。猜中的那个只作为高亮项出现。
+  if (!draft.usage) {
+    questions.push({
+      field: 'usage',
+      ask: '这份结论的用途是什么？',
+      why: '用途决定合规边界与责任归属，必须由你确认——系统不替你决定，也不能由模型推断。',
+      options: USAGE_SCOPES.map((u) => ({ value: u, label: USAGE_SCOPE_LABELS[u].label, hint: USAGE_SCOPE_LABELS[u].hint })),
+    });
+  }
+
+  return { complete: questions.length === 0, questions, rejection };
+}
+
+/** 把人的回答回填进草稿。取值非法即报错，不做最近似匹配——
+ *  在意图层猜一个相近值，等于替用户改需求。 */
+export function applyClarifyAnswers(
+  draft: IntentDraft,
+  answers: ClarifyAnswer[],
+): { ok: true; draft: IntentDraft } | { ok: false; reason: string } {
+  const next: IntentDraft = { ...draft, identityFactors: [...draft.identityFactors], constraints: [...draft.constraints] };
+  for (const ans of answers) {
+    const first = ans.values.find((v) => typeof v === 'string' && v.trim() !== '')?.trim();
+    switch (ans.field) {
+      case 'subjectKind':
+        if (!isSubjectKind(first)) return { ok: false, reason: `subjectKind 取值非法：${String(first)}` };
+        if (next.subjectKind !== first) next.identityFactors = []; // 换粒度后旧因子不再适用
+        next.subjectKind = first;
+        break;
+      case 'identityFactors':
+        next.identityFactors = ans.values.map((v) => String(v).trim()).filter((v) => v !== '').slice(0, 6);
+        break;
+      case 'objective': {
+        const obj = cleanString(first, 300);
+        if (!obj) return { ok: false, reason: 'objective 不能为空' };
+        next.objective = obj;
+        break;
+      }
+      case 'outputForm':
+        if (!isOutputForm(first)) return { ok: false, reason: `outputForm 取值非法：${String(first)}` };
+        next.outputForm = first;
+        break;
+      case 'usage':
+        // 只有走到这里（人明确作答）才允许写入 usage。
+        if (!isUsageScope(first)) return { ok: false, reason: `usage 取值非法：${String(first)}` };
+        next.usage = first;
+        break;
+      default:
+        return { ok: false, reason: `未知的待澄清字段：${String((ans as { field?: unknown }).field)}` };
+    }
+  }
+  return { ok: true, draft: next };
+}
+
+/** 草稿 → 正式意图规格。调用前必须先过 assessIntent().complete，本函数不做兜底填充：
+ *  该有的字段没有就是调用方的错，静默补默认值会制造「已澄清」的假象。 */
+export function toIntentSpec(draft: IntentDraft, id: string): IntentSpec {
+  if (!draft.subjectKind || !draft.objective || !draft.outputForm || !draft.usage) {
+    throw new Error('意图未澄清，不得转为 IntentSpec');
+  }
+  return {
+    id,
+    raw: draft.raw,
+    subject: { kind: draft.subjectKind, identityFactors: draft.identityFactors },
+    objective: draft.objective,
+    outputForm: draft.outputForm,
+    usage: draft.usage,
+    constraints: draft.constraints,
+  };
+}
+
+/** 一句话复述意图，供界面回显「系统理解成了什么」。
+ *  用户看不到这句复述就没法发现理解偏差，反问也就只是走形式。 */
+export function describeIntent(intent: IntentSpec): string {
+  const subject = SUBJECT_KIND_LABELS[intent.subject.kind].label;
+  const form = OUTPUT_FORM_LABELS[intent.outputForm].label;
+  const usage = USAGE_SCOPE_LABELS[intent.usage].label;
+  const factors = intent.subject.identityFactors.length ? `（标识：${intent.subject.identityFactors.join(' / ')}）` : '';
+  return `对象：${subject}${factors} ｜ 结论：${form} ｜ 用途：${usage} ｜ 目标：${intent.objective}`;
+}
+
+// ───────────────────────────── 段 3：算法规格校验 ─────────────────────────────
+
+/** 规格来自模型，同样按不可信输入处理。
+ *  caveats 故意要求非空：边界声明缺失时，调用方会把「没查到」当成「不存在」，
+ *  这是这类系统最常见也最致命的一种误读。 */
+export function normalizeAlgorithmSpec(
+  raw: unknown,
+  expect: { id: string; intentId: string },
+): { ok: true; spec: AlgorithmSpec } | { ok: false; reason: string } {
+  if (!raw || typeof raw !== 'object') return { ok: false, reason: '算法规格须为对象' };
+  const src = raw as Record<string, unknown>;
+
+  const inputsRaw = Array.isArray(src.inputs) ? src.inputs : [];
+  const inputs: ParamSpec[] = [];
+  for (const item of inputsRaw.slice(0, 12)) {
+    const p = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+    const name = cleanString(p.name, 60);
+    const type = p.type;
+    if (!name) return { ok: false, reason: 'inputs 中有参数缺少 name' };
+    if (type !== 'string' && type !== 'number' && type !== 'boolean') {
+      return { ok: false, reason: `参数 ${name} 的 type 非法（仅 string/number/boolean）` };
+    }
+    inputs.push({ name, type, required: p.required === true, description: cleanString(p.description, 200) ?? '' });
+  }
+
+  const stepsRaw = Array.isArray(src.steps) ? src.steps : [];
+  const steps = stepsRaw
+    .slice(0, 20)
+    .map((item, i) => {
+      const s = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+      return {
+        order: typeof s.order === 'number' && Number.isFinite(s.order) ? s.order : i + 1,
+        action: cleanString(s.action, 200) ?? '',
+        target: cleanString(s.target, 120) ?? undefined,
+        note: cleanString(s.note, 240) ?? undefined,
+      };
+    })
+    .filter((s) => s.action !== '')
+    .sort((a, b) => a.order - b.order);
+  if (steps.length === 0) return { ok: false, reason: 'steps 不能为空：没有计算步骤就没有可审的算法' };
+
+  const rulesRaw = Array.isArray(src.rules) ? src.rules : [];
+  const rules = rulesRaw.slice(0, 20).map((item) => {
+    const r = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+    return {
+      when: cleanString(r.when, 200) ?? '',
+      then: cleanString(r.then, 200) ?? '',
+      else: cleanString(r.else, 200) ?? undefined,
+      basis: cleanString(r.basis, 240) ?? '',
+    };
+  }).filter((r) => r.when !== '' && r.then !== '');
+
+  const schemaRaw = Array.isArray(src.outputSchema) ? src.outputSchema : [];
+  const outputSchema: SchemaField[] = schemaRaw.slice(0, 20).map((item) => {
+    const f = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+    return {
+      name: cleanString(f.name, 60) ?? '',
+      type: cleanString(f.type, 40) ?? 'unknown',
+      description: cleanString(f.description, 200) ?? '',
+    };
+  }).filter((f) => f.name !== '');
+  if (outputSchema.length === 0) return { ok: false, reason: 'outputSchema 不能为空：调用方必须知道拿到什么' };
+
+  const caveats = cleanStringList(src.caveats, 10, 240);
+  if (caveats.length === 0) {
+    return { ok: false, reason: 'caveats 不能为空：漏检与不可及范围是责任边界，不能省略' };
+  }
+
+  return { ok: true, spec: { id: expect.id, intentId: expect.intentId, inputs, steps, rules, outputSchema, caveats } };
+}
+
+/** 规格 → 生成提示词中的一段。代码生成只允许翻译它，不允许增加逻辑。
+ *  写成「已定事项」而非「参考信息」：语气决定模型是照着写还是自由发挥。 */
+export function renderSpecForPrompt(spec: AlgorithmSpec): string {
+  const lines = [
+    '以下算法规格已由人确认，代码只允许逐条翻译它，不得增加、删减或改写规则：',
+    `目标：${spec.steps.map((s) => s.action).join(' → ')}`,
+    '步骤：',
+    ...spec.steps.map((s) => `  ${s.order}. ${s.action}${s.target ? `（对象：${s.target}）` : ''}`),
+    ...(spec.rules.length
+      ? ['判定规则：', ...spec.rules.map((r) => `  - 当 ${r.when} → ${r.then}${r.else ? `；否则 ${r.else}` : ''}（依据：${r.basis}）`)]
+      : []),
+    '输出列（必须与之一致）：',
+    ...spec.outputSchema.map((f) => `  - ${f.name}（${f.type}）：${f.description}`),
+    '边界声明（随结果返回，不得省略）：',
+    ...spec.caveats.map((c) => `  - ${c}`),
+  ];
+  return lines.join('\n');
+}

@@ -3,3 +3,4 @@ export * from './protocol.js';
 export * from './capability.js';
 export * from './limits.js';
 export * from './pipeline.js';
+export * from './intent.js';
