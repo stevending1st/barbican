@@ -185,6 +185,82 @@ void (async () => {
           check('caveats 随信封投递', parsed.envelope.manifest.caveats.length > 0);
         }
       }
+
+      // ---- 改代码重发新版本（republish）----
+      // 先给注册轮回填 registered 回执：getLatestFunctionRecord 只认「注册成功」的轮次。
+      const { republishFunction } = await import('../apps/scout/lib/publish.ts');
+      recordOutcome(ok.taskId, {
+        taskId: ok.taskId,
+        ok: true,
+        rows: [],
+        registered: {
+          name: 'evidence-by-region',
+          version: '1.0.0',
+          codeHash: 'sha256:seed',
+          specId: ok.spec.id,
+          serviceStatus: 'active',
+        },
+      });
+
+      const noFn = await republishFunction({ fnName: 'never-registered', code: 'export default [];', conversationId: null });
+      check('未注册成功的函数名拒绝发新版本', noFn.ok === false && noFn.stage === 'record');
+      const badName = await republishFunction({ fnName: 'Bad_Name!', code: 'export default [];', conversationId: null });
+      check('republish 同样校验函数名规则', badName.ok === false && badName.stage === 'request');
+
+      const evil = await republishFunction({ fnName: 'evidence-by-region', code: "const fs = require('fs');", conversationId: null });
+      check('新代码被 AST 拦截', evil.ok === false && evil.stage === 'ast');
+      check('拦截时带回被拒代码', evil.ok === false && evil.code === "const fs = require('fs');");
+
+      const revised = await republishFunction({
+        fnName: 'evidence-by-region',
+        code: 'export default [{ region: "某市", count: 2 }];',
+        conversationId: null,
+      });
+      check('改代码发新版本成功', revised.ok === true, revised.ok ? '' : `${revised.stage}: ${revised.reason}`);
+      if (revised.ok) {
+        check('新版本有自己的 taskId', revised.taskId !== ok.taskId);
+        const revPath = path.join(resolveRepoRoot(), 'tmp', 'outbound', `${revised.taskId}.register.json`);
+        const revSig = path.join(resolveRepoRoot(), 'tmp', 'outbound', `${revised.taskId}.sig`);
+        check('新版本信封已落盘', existsSync(revPath) && existsSync(revSig));
+        delivered.push(revPath, revSig);
+        if (existsSync(revPath)) {
+          const parsed = parseRegisterEnvelope(readFileSync(revPath, 'utf8'));
+          const prevParsed = parseRegisterEnvelope(readFileSync(regPath, 'utf8'));
+          check('新版本信封通过校验', parsed.ok, parsed.ok ? '' : parsed.reason);
+          check('上次信封参照可解析', prevParsed.ok);
+          if (parsed.ok && prevParsed.ok) {
+            check('新版本沿用同一函数名', parsed.envelope.manifest.name === 'evidence-by-region');
+            // manifest 原样沿用：与**上次注册信封**逐字节一致，而不是与夹具 spec 一致
+            // （publish 本来就按方案重新生成过规格，参照物只能是上次投出去的承诺）。
+            check(
+              'manifest 原样沿用（与上次注册信封逐字段一致，不被重拼改口）',
+              JSON.stringify(parsed.envelope.manifest) === JSON.stringify(prevParsed.envelope.manifest),
+            );
+            check('新 specId（新制品节点，不冒充上次注册）', parsed.envelope.specId !== ok.spec.id);
+            check('信封仍不含 version / limits', !('version' in parsed.envelope) && !('limits' in parsed.envelope));
+          }
+        }
+        // 给修订轮回填 registered 回执后，按函数名找回的最近注册轮应指向修订轮。
+        recordOutcome(revised.taskId, {
+          taskId: revised.taskId,
+          ok: true,
+          rows: [],
+          registered: {
+            name: 'evidence-by-region',
+            version: '1.0.1',
+            codeHash: 'sha256:revised',
+            specId: revised.spec?.id ?? '',
+            serviceStatus: 'active',
+          },
+        });
+        const latest = await import('../apps/scout/lib/session-store.ts').then((m) => m.getLatestFunctionRecord('evidence-by-region'));
+        check('留档可按函数名找回最近注册轮', latest !== null);
+        if (latest) {
+          check('找回的是修订轮（最新注册）', latest.record.taskId === revised.taskId);
+          check('留档的 manifest 与投递一致', latest.manifest.name === 'evidence-by-region');
+          check('留档记录代码来源为 edited（人改）', latest.record.codeSource === 'edited');
+        }
+      }
     }
   } finally {
     closeSessionsForTest(); // 先关库再删临时目录（WAL 文件被占用时 rmSync 会 EBUSY）

@@ -17,7 +17,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { resolveRepoRoot } from '@barbican/shared/node';
-import type { AlgorithmSpec, FeasibilityVerdict, IntentSpec, TaskOutcome } from '@barbican/shared';
+import type { AlgorithmSpec, FeasibilityVerdict, IntentSpec, RegisterEnvelope, TaskOutcome } from '@barbican/shared';
 
 const DB_RELATIVE_PATH = path.join('data', 'sessions.db');
 const MAX_CODE_BYTES = 64 * 1024; // 与城门投递上限同量级，防止异常代码撑爆库
@@ -90,6 +90,17 @@ function migrate(db: Database.Database): void {
     db.exec(`ALTER TABLE chat_records ADD COLUMN spec_source TEXT NOT NULL DEFAULT 'model'`);
     log('已迁移：chat_records 增加 spec_source 列（历史记录按模型产出计）');
   }
+  // v6：函数名。注册轮（B 路径）留档它属于哪个函数——「改代码重发新版本」要按函数名
+  // 找回最近一次注册的制品来重建信封，域隔离决定了斥候不能去读瓮城注册表。
+  if (!has('fn_name')) {
+    db.exec('ALTER TABLE chat_records ADD COLUMN fn_name TEXT');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_chat_fn ON chat_records (fn_name, created_ms DESC)');
+    log('已迁移：chat_records 增加 fn_name 列');
+  }
+  if (!has('manifest_json')) {
+    db.exec('ALTER TABLE chat_records ADD COLUMN manifest_json TEXT');
+    log('已迁移：chat_records 增加 manifest_json 列');
+  }
 
   const orphan = db
     .prepare('SELECT COUNT(*) AS c, MIN(created_ms) AS first_ms FROM chat_records WHERE conversation_id IS NULL')
@@ -144,6 +155,8 @@ export interface ChatRecordDetail extends ChatRecordSummary {
   /** 当时的可行性裁决（段2）。老记录与未做裁决的轮次为 null——
    *  null 表示「没有记录」，不等于「判过可行」。 */
   verdict: FeasibilityVerdict | null;
+  /** 注册轮（B 路径）的函数名；执行轮为 null。 */
+  fnName: string | null;
   /** 状态 blocked 时的理由原文（其余为 null）。 */
   reason: string | null;
 }
@@ -178,7 +191,7 @@ export function isConversationId(value: unknown): value is string {
 /** 单例：dev 热重载会重复求值模块，用 globalThis 挂载避免反复打开同一文件。
  *  注意：持有者跨热重载存活，所以「结构版本」也要挂在它上面——否则本模块升级后
  *  连接仍是旧结构，migrate 永远不会补列（表现为写入静默失败：no such column）。 */
-const SCHEMA_VERSION = 5; // 2 = 会话分组；3 = 意图与算法规格；4 = 可行性裁决；5 = 规格来源
+const SCHEMA_VERSION = 6; // 2 = 会话分组；3 = 意图与算法规格；4 = 可行性裁决；5 = 规格来源；6 = 函数名
 /** 仅供测试断言结构版本已前进；运行时代码不得依赖此值。 */
 export const SESSIONS_SCHEMA_VERSION_FOR_TEST = SCHEMA_VERSION;
 
@@ -299,6 +312,11 @@ export function recordAsk(input: {
   /** 规格来源：规格编辑重跑走 'edited'，其余按 'model'。 */
   specSource?: SpecSource;
   verdict?: FeasibilityVerdict | null;
+  /** 注册轮（B 路径）专用：本轮登记的是哪个函数。执行轮恒为空。 */
+  fnName?: string | null;
+  /** 注册轮（B 路径）专用：本轮登记的函数 manifest（对外承诺：入参/输出/边界声明）。
+   *  原样留档而不是从 spec 重拼——「重发新版本」必须沿用同一份承诺，重拼等于允许改口。 */
+  manifest?: unknown;
 }): void {
   const db = getDb();
   if (!db) return;
@@ -306,8 +324,8 @@ export function recordAsk(input: {
     const now = Date.now();
     const code = input.code.length > MAX_CODE_BYTES ? input.code.slice(0, MAX_CODE_BYTES) : input.code;
     db.prepare(
-      `INSERT INTO chat_records (task_id, conversation_id, question, code, code_source, status, intent_json, spec_json, spec_source, verdict_json, created_ms, created_at)
-       VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)
+      `INSERT INTO chat_records (task_id, conversation_id, question, code, code_source, status, intent_json, spec_json, spec_source, verdict_json, fn_name, manifest_json, created_ms, created_at)
+       VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(task_id) DO NOTHING`,
     ).run(
       input.taskId,
@@ -319,6 +337,8 @@ export function recordAsk(input: {
       safeJson(input.spec),
       input.specSource ?? 'model',
       safeJson(input.verdict),
+      input.fnName ?? null,
+      safeJson(input.manifest),
       now,
       new Date(now).toISOString(),
     );
@@ -412,6 +432,8 @@ type RawRow = {
   intent_json?: string | null;
   spec_json?: string | null;
   verdict_json?: string | null;
+  fn_name?: string | null;
+  manifest_json?: string | null;
   reason?: string | null;
   row_count: number | null;
   error_domain: string | null;
@@ -475,6 +497,7 @@ function toDetail(r: RawRow): ChatRecordDetail {
     intent: parseJson<IntentSpec>(r.intent_json),
     spec: parseJson<AlgorithmSpec>(r.spec_json),
     verdict: parseJson<FeasibilityVerdict>(r.verdict_json),
+    fnName: r.fn_name ?? null,
     reason: r.reason ?? null,
   };
 }
@@ -558,6 +581,38 @@ export function getConversation(id: string, maxTurns = 100): ConversationDetail 
     };
   } catch (err) {
     log(`会话详情读取失败（id=${id}）：${err instanceof Error ? err.message : String(err)}`);
+    return null;
+  }
+}
+
+/** 按函数名取最近一次**注册成功**的轮次（B 路径「改代码重发新版本」的依据）。
+ *  republish 要用它重建注册信封：域隔离决定斥候不读瓮城注册表，函数对外承诺的
+ *  manifest 以留档为准（原样复用，不从 spec 重拼——重拼等于允许改口）。
+ *  取不到（从未注册 / 最近一次没成功）返回 null，由调用方拒绝——
+ *  没成功过就「改版本」等于凭空造承诺。 */
+export function getLatestFunctionRecord(
+  fnName: string,
+): { record: ChatRecordDetail; manifest: RegisterEnvelope['manifest'] } | null {
+  const db = getDb();
+  if (!db) return null;
+  try {
+    const rows = db
+      .prepare(
+        `SELECT * FROM chat_records
+          WHERE fn_name = ? AND status = 'done' AND manifest_json IS NOT NULL
+          ORDER BY created_ms DESC LIMIT 1`,
+      )
+      .all(fnName) as RawRow[];
+    const r = rows[0];
+    if (!r) return null;
+    const manifest = parseJson<RegisterEnvelope['manifest']>(r.manifest_json);
+    const detail = toDetail(r);
+    // done 不一定注册成功：一次性执行轮也可能是 done。必须有 registered 回执才算。
+    const registered = detail.outcome?.ok ? detail.outcome.registered : undefined;
+    if (!manifest || !registered) return null;
+    return { record: detail, manifest };
+  } catch (err) {
+    log(`函数留档读取失败（fn=${fnName}）：${err instanceof Error ? err.message : String(err)}`);
     return null;
   }
 }

@@ -21,7 +21,8 @@ import {
 } from '@barbican/shared';
 import type { PipelineResult } from '@/lib/pipeline'; // type-only：不进客户端 bundle
 import { StatusPanel, type TaskPhase } from './components/StatusPanel';
-import { CodePanel, type CodePanelView } from './components/CodePanel';
+import { CodePanel, type CodePanelFnContext, type CodePanelView } from './components/CodePanel';
+import { CodePeek } from './components/CodePeek';
 import { ResultView } from './components/ResultView';
 import { ClarifyCard, type ClarifyPolicy } from './components/ClarifyCard';
 import { VerdictCard } from './components/VerdictCard';
@@ -58,6 +59,8 @@ interface ConversationTurn {
   durationMs: number | null;
   code: string;
   outcome: TaskOutcome | null;
+  /** 注册/修订轮（B 路径）的函数名；执行轮为 null。 */
+  fnName?: string | null;
   /** 该轮生效的算法规格（回放时既用它还原边界声明，也用它渲染规格卡）。 */
   spec?: AlgorithmSpec | null;
   /** 该轮的可行性裁决（段2）。老记录与未做裁决的轮次为空。 */
@@ -114,6 +117,10 @@ interface ChatItem {
   infeasible?: { reason: string };
   /** 该轮对应的原始问题（澄清卡提交时要用，此时输入框已被清空）。 */
   question?: string;
+  /** 本轮生成的代码（只读进气泡）：中间栏只留给函数，一次性代码在这里看。 */
+  code?: string;
+  /** 本轮所属的函数（注册/修订轮有）：回执到达后由轮询补版本号。 */
+  fn?: CodePanelFnContext;
 }
 
 /** gate 阶段时长估计：签名配对等待（≤500ms）+ 摆渡延迟（800ms）+ 余量。 */
@@ -129,8 +136,11 @@ export default function Home() {
   const cancelRef = useRef(0); // 轮询取消令牌：每提交新任务自增，旧轮询自动终止
   const keyRef = useRef(1);
   const [uiConfigured, setUiConfigured] = useState(false); // 设置页是否已存 UI 配置；挂载后读取，避免 hydration 不一致
-  const [codeView, setCodeView] = useState<CodePanelView>({ state: 'empty' }); // 中间代码编辑器数据源
-  const [running, setRunning] = useState(false); // 编辑后重跑中（与 busy 分开：不阻塞右侧输入）
+  const [codeView, setCodeView] = useState<CodePanelView>({ state: 'empty' }); // 中间函数面板数据源（只留给函数）
+  const [running, setRunning] = useState(false); // 规格编辑重跑中（与 busy 分开：不阻塞右侧输入）
+  // 函数调试（B 路径）：发布新版本 / 试调用各自进行中。
+  const [republishing, setRepublishing] = useState(false);
+  const [calling, setCalling] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false); // 会话抽屉（左侧「历史对话」入口）
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
@@ -209,19 +219,34 @@ export default function Home() {
           infeasible: blocked ? { reason: r.reason ?? '已判定不可行' } : undefined,
           text: blocked ? undefined : r.outcome ? undefined : '（该轮未取到执行结果，可能已超时）',
           timedOut: !blocked && !r.outcome,
+          // 一次性代码进气泡只读查看（中间栏只留给函数）
+          code: r.code || undefined,
+          // 注册/修订轮带函数上下文：版本来自 registered 回执
+          fn:
+            r.fnName && r.outcome?.ok && r.outcome.registered
+              ? { name: r.fnName, version: r.outcome.registered.version, inputs: r.spec?.inputs }
+              : undefined,
         });
       }
       setItems(next);
       setConversationId(conv.id);
       setConversationTitle(conv.title);
       setPendingAnswers([]); // 回放是只读的：不带入任何未提交的澄清答案
-      const last = conv.records[conv.records.length - 1];
-      // 判为不可行的轮次没有代码：中间栏保持空态，否则会挂着一个空编辑器加一个查不到的 taskId。
+      // 中间栏只留给函数：回放里最后一条**注册成功**的轮次上面板（可继续改代码发新版本、试调用）。
+      // 没有函数轮就保持空态——一次性任务代码不再进面板（FR-402 的定位已收窄为函数显示与调试）。
+      const fnRecord = [...conv.records].reverse().find((r) => r.outcome?.ok && r.outcome.registered);
+      const fnReg = fnRecord?.outcome?.ok ? fnRecord.outcome.registered : undefined;
       setCodeView(
-        last && last.status !== 'blocked'
-          ? { state: 'success', code: last.code, taskId: last.taskId }
+        fnRecord && fnReg && fnRecord.fnName
+          ? {
+              state: 'success',
+              code: fnRecord.code,
+              taskId: fnRecord.taskId,
+              fn: { name: fnRecord.fnName, version: fnReg.version, inputs: fnRecord.spec?.inputs },
+            }
           : { state: 'empty' },
       );
+      const last = conv.records[conv.records.length - 1];
       setPhase(
         !last
           ? { state: 'idle' }
@@ -263,6 +288,17 @@ export default function Home() {
         if (data.found && data.outcome) {
           // caveats 与结果同路返回（FR-603）：边界声明不能等到用户去翻历史才有。
           patchItem(itemKey, { outcome: data.outcome, caveats: data.caveats ?? [] });
+          // 注册回执（B 路径）：版本由注册表分配，到账后回填气泡与面板的函数上下文，
+          // 让「发布新版本」「试调用」立刻带着真实版本工作。
+          const reg = data.outcome.ok ? data.outcome.registered : undefined;
+          if (reg) {
+            setItems((prev) =>
+              prev.map((it) => (it.key === itemKey && it.fn ? { ...it, fn: { ...it.fn, version: reg.version } } : it)),
+            );
+            setCodeView((prev) =>
+              prev.taskId === taskId && prev.fn ? { ...prev, fn: { ...prev.fn, version: reg.version } } : prev,
+            );
+          }
           // 拦截域由 outcome 携带（斥候审查在请求阶段返回；城门/瓮城在此回传），不再硬编码为瓮城。
           setPhase(data.outcome.ok
             ? { state: 'done' }
@@ -292,11 +328,11 @@ export default function Home() {
   };
 
   /** 统一提问通道：首次提问与「澄清后继续」共用。
-   *  reuseKey 非空时复用那条系统气泡（不再追加一轮问答），让澄清卡原地变成进度提示。 */
+   *  reuseKey 非空时复用那条系统气泡（不再追加一轮问答），让澄清卡原地变成进度提示。
+   *  注意：提问轮不碰中间栏——那是函数面板，一次性分析代码只进气泡（CodePeek 只读查看）。 */
   const askServer = async (question: string, answers?: ClarifyAnswer[], reuseKey?: number): Promise<void> => {
     cancelRef.current += 1; // 取消进行中的轮询
     setBusy(true);
-    setCodeView({ state: 'pending' }); // 中间栏先进入生成态
     const sysKey = reuseKey ?? pushItem({ role: 'system', text: `${DOMAIN_LABELS.scout}正在探查…` });
     setPhase({ state: 'submitting' });
     try {
@@ -319,47 +355,50 @@ export default function Home() {
           setConversationId(data.conversationId);
           setConversationTitle((prev) => prev ?? question);
         }
-        setCodeView({ state: 'success', code: data.code, taskId: data.taskId });
-        // 裁决与代码同路进气泡：人先看「能不能做」，再看「算出来什么」。
-        patchItem(sysKey, { text: undefined, verdict: data.verdict, spec: data.spec, specTaskId: data.taskId }); // 撤下占位文案，等待轮询结果
+        // 裁决与代码同路进气泡：人先看「能不能做」，再看「算出来什么」；代码折叠在气泡里只读查看。
+        patchItem(sysKey, {
+          text: undefined,
+          verdict: data.verdict,
+          spec: data.spec,
+          specTaskId: data.taskId,
+          code: data.code,
+        });
         setPhase({ state: 'gate' });
         void pollLoop(data.taskId, sysKey);
         return;
       }
       if (data.stage === 'feasibility') {
         // 段 2 判定不可行：不生成代码（这是 PRD 的硬要求，不是优化）。
-        // 中间栏保持空态——没有代码可看，也不该让人以为「生成失败了」。
-        setCodeView({ state: 'empty' });
         patchItem(sysKey, { text: undefined, verdict: data.verdict, infeasible: { reason: data.reason } });
         setPhase({ state: 'blocked', domain: 'scout' });
         return;
       }
       if (data.stage === 'clarify') {
-        // 未澄清不是失败：中间栏回到空态（还没生成任何代码），气泡换成问答卡。
-        setCodeView({ state: 'empty' });
+        // 未澄清不是失败：还没生成任何代码，气泡换成问答卡。
         setPhase({ state: 'idle' });
         patchItem(sysKey, { text: undefined, clarify: data.clarify, question });
         return;
       }
       if (data.stage === 'compliance') {
-        setCodeView({ state: 'empty' });
         patchItem(sysKey, { text: undefined, compliance: { reason: data.reason, rule: data.rule }, question });
         setPhase({ state: 'blocked', domain: 'scout' });
         return;
       }
       if (data.stage === 'ast') {
-        // FR-404 拦截事件：气泡只留 Alert 文案，代码 + 原因进中间栏（FR-402）
-        setCodeView({ state: 'blocked', code: data.code, reason: data.reason });
-        patchItem(sysKey, { text: undefined, reviewFailed: true, reviewReason: data.reason });
+        // FR-404 拦截事件：被拒代码进气泡（只读），中间栏不受影响——那里只显示函数。
+        patchItem(sysKey, {
+          text: undefined,
+          reviewFailed: true,
+          reviewReason: data.reason,
+          code: data.code,
+        });
         setPhase({ state: 'blocked', domain: 'scout' });
       } else {
-        setCodeView({ state: 'error', reason: `生成失败（${data.stage}）：${data.reason}` });
         patchItem(sysKey, { text: `生成失败（${data.stage}）：${data.reason}`, error: true });
         setPhase({ state: 'blocked', domain: 'scout' });
       }
     } catch (err) {
       const reason = `提交失败：${err instanceof Error ? err.message : String(err)}`;
-      setCodeView({ state: 'error', reason });
       patchItem(sysKey, { text: reason, error: true });
       setPhase({ state: 'blocked', domain: 'scout' });
     } finally {
@@ -385,62 +424,99 @@ export default function Home() {
     await askServer(question, merged, key);
   };
 
-  /** 运行用户编辑后的代码（FR-402 编辑扩展）：与 submit 共用签名投递与轮询，区别是不经 LLM 生成。
-   *  审查拦截时保留用户改动（data.code），不把编辑器内容回退掉。 */
-  const runEdited = async (code: string): Promise<void> => {
-    if (running) return;
+  /** 发布新版本（B 路径调试一）：人改了面板上的函数代码后提交。契约不变（manifest 沿用
+   *  留档），版本由注册表递增。被 AST 拦截时代码留在面板（红色原因条标出问题），不回退编辑。 */
+  const republishVersion = async (code: string): Promise<void> => {
+    const fn = codeView.fn;
+    if (!fn || republishing || calling) return;
     cancelRef.current += 1;
-    setRunning(true);
-    setCodeView({ state: 'pending', code }); // 保留代码：重跑期间仍可继续编辑
-    const sysKey = pushItem({ role: 'system', text: '' });
+    setRepublishing(true);
+    setCodeView({ state: 'pending', code, fn }); // 保留代码：注册期间仍可继续编辑
     setPhase({ state: 'submitting' });
-    // 带上本轮问题，历史记录才能追溯"这次改动是为哪个问题做的"
-    const lastQuestion = [...items].reverse().find((it) => it.role === 'user')?.text ?? '';
+    const sysKey = pushItem({ role: 'system', text: `正在为 ${fn.name} 注册新版本…` });
     try {
-      const res = await fetch('/api/run', {
+      const res = await fetch('/api/republish', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ code, question: lastQuestion, conversationId: conversationId ?? undefined }),
+        body: JSON.stringify({ fnName: fn.name, code, conversationId: conversationId ?? undefined }),
       });
-      const data = (await res.json()) as PipelineResult & { conversationId?: string };
-      if (data.ok) {
-        if (data.conversationId) setConversationId(data.conversationId);
-        setCodeView({ state: 'success', code: data.code, taskId: data.taskId });
-        patchItem(sysKey, { text: undefined });
+      const data = (await res.json()) as {
+        ok: boolean;
+        stage?: string;
+        reason?: string;
+        code?: string;
+        taskId?: string;
+      };
+      if (data.ok && data.taskId) {
+        setCodeView({ state: 'success', code, taskId: data.taskId, fn });
+        patchItem(sysKey, { text: undefined, fn, code });
         setPhase({ state: 'gate' });
         void pollLoop(data.taskId, sysKey);
         return;
       }
       if (data.stage === 'ast') {
-        setCodeView({ state: 'blocked', code: data.code ?? code, reason: data.reason });
+        setCodeView({ state: 'blocked', code: data.code ?? code, reason: data.reason, fn });
         patchItem(sysKey, { text: undefined, reviewFailed: true, reviewReason: data.reason });
         setPhase({ state: 'blocked', domain: 'scout' });
         return;
       }
-      setCodeView({ state: 'error', reason: `运行失败（${data.stage}）：${data.reason}` });
-      patchItem(sysKey, { text: `运行失败（${data.stage}）：${data.reason}`, error: true });
+      const reason = `发布新版本失败（${data.stage ?? 'request'}）：${data.reason ?? ''}`;
+      setCodeView({ state: 'error', reason, fn });
+      patchItem(sysKey, { text: reason, error: true });
       setPhase({ state: 'blocked', domain: 'scout' });
     } catch (err) {
-      const reason = `运行失败：${err instanceof Error ? err.message : String(err)}`;
-      setCodeView({ state: 'error', reason });
+      const reason = `发布新版本失败：${err instanceof Error ? err.message : String(err)}`;
+      setCodeView({ state: 'error', reason, fn });
       patchItem(sysKey, { text: reason, error: true });
       setPhase({ state: 'blocked', domain: 'scout' });
     } finally {
-      setRunning(false);
+      setRepublishing(false);
     }
   };
 
-  /** 按人改后的规格重新生成（FR-603 编辑扩展）。与另外两个入口的边界：
-   *  - 与 runEdited 的区别：代码仍由模型生成，只是输入换成一份人改过的规格；
-   *  - 与 submit 的区别：不重走意图与裁决，那两层没变，重问一遍只会让人重答已答过的话。
-   *  结果原地回到那张规格卡所在的对话气泡：人是在这张卡上改的，回执也该落回同一处。 */
+  /** 试调用（B 路径调试二）：按 manifest 入参填表 → POST /api/fn/{name} → 结果进气泡
+   *  （沿用 /api/result 轮询）。调用信封经城门验签摆渡，与外部调用方走完全同一条路。 */
+  const tryCall = async (params: Record<string, unknown>): Promise<void> => {
+    const fn = codeView.fn;
+    if (!fn || calling || republishing) return;
+    cancelRef.current += 1;
+    setCalling(true);
+    setPhase({ state: 'submitting' });
+    const sysKey = pushItem({ role: 'system', text: `正在调用 ${fn.name}…` });
+    try {
+      const res = await fetch(`/api/fn/${encodeURIComponent(fn.name)}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ params }),
+      });
+      const data = (await res.json()) as { ok: boolean; taskId?: string; reason?: string };
+      if (data.ok && data.taskId) {
+        patchItem(sysKey, { text: undefined, fn });
+        setPhase({ state: 'gate' });
+        void pollLoop(data.taskId, sysKey);
+        return;
+      }
+      patchItem(sysKey, { text: `调用被拒绝：${data.reason ?? '未知原因'}`, error: true });
+      setPhase({ state: 'blocked', domain: 'scout' });
+    } catch (err) {
+      const reason = `调用失败：${err instanceof Error ? err.message : String(err)}`;
+      patchItem(sysKey, { text: reason, error: true });
+      setPhase({ state: 'blocked', domain: 'scout' });
+    } finally {
+      setCalling(false);
+    }
+  };
+
+  /** 按人改后的规格重新生成（FR-603 编辑扩展）。与发布/修订的边界：
+   *  - 与 republish 的区别：代码仍由模型生成，只是输入换成一份人改过的规格；
+   *  - 与 ask 的区别：不重走意图与裁决，那两层没变，重问一遍只会让人重答已答过的话。
+   *  结果原地回到那张规格卡所在的对话气泡：人是在这张卡上改的，回执也该落回同一处。
+   *  提问轮不碰中间栏——那是函数面板，一次性代码只进气泡（CodePeek 只读查看）。 */
   const respec = async (itemKey: number, taskId: string, draft: AlgorithmSpec): Promise<SpecSubmitResult> => {
     if (running || busy) return { ok: false, reason: '上一次投递还在进行，请稍后再试' };
     const beforePhase = phase;
-    const beforeCodeView = codeView;
     cancelRef.current += 1;
     setRunning(true);
-    setCodeView({ state: 'pending' });
     setPhase({ state: 'submitting' });
     patchItem(itemKey, { outcome: undefined, reviewFailed: false, reviewReason: undefined });
     try {
@@ -462,27 +538,23 @@ export default function Home() {
       };
       if (data.ok && data.taskId && data.code) {
         if (data.conversationId) setConversationId(data.conversationId);
-        setCodeView({ state: 'success', code: data.code, taskId: data.taskId });
-        patchItem(itemKey, { spec: data.spec, specTaskId: data.taskId, text: undefined });
+        patchItem(itemKey, { spec: data.spec, specTaskId: data.taskId, text: undefined, code: data.code });
         setPhase({ state: 'gate' });
         void pollLoop(data.taskId, itemKey);
         return { ok: true, restored: data.restored, specApplied: data.specApplied };
       }
       if (data.stage === 'ast') {
-        // 拦截时保留被拒代码：中间栏要高亮标出问题行，且原气泡仍留着规格卡供继续修改。
-        setCodeView({ state: 'blocked', code: data.code, reason: data.reason });
-        patchItem(itemKey, { reviewFailed: true, reviewReason: data.reason });
+        // 拦截时保留被拒代码（只读进气泡）：原气泡仍留着规格卡供继续修改。
+        patchItem(itemKey, { reviewFailed: true, reviewReason: data.reason, code: data.code });
         setPhase({ state: 'blocked', domain: 'scout' });
         return { ok: false, reason: data.reason };
       }
-      // 规格本身被收口拒绝时**什么都没发生**：没有生成、没有投递。此时把中间栏与状态面板
-      // 恢复到进入前的样子——原代码还在那儿（人可能还要看），也不留 submitting 的假进度。
+      // 规格本身被收口拒绝时**什么都没发生**：没有生成、没有投递。此时把状态面板
+      // 恢复到进入前的样子，也不留 submitting 的假进度。
       setPhase(beforePhase);
-      setCodeView(beforeCodeView);
       return { ok: false, reason: data.reason ?? '规格未通过校验' };
     } catch (err) {
       const reason = `重新生成失败：${err instanceof Error ? err.message : String(err)}`;
-      setCodeView({ state: 'error', reason });
       setPhase({ state: 'blocked', domain: 'scout' });
       return { ok: false, reason };
     } finally {
@@ -527,15 +599,22 @@ export default function Home() {
       };
       if (data.ok && data.taskId && data.spec) {
         setPublishTarget(null);
-        setCodeView({ state: 'success', code: data.code ?? '', taskId: data.taskId });
-        patchItem(sysKey, { text: undefined, spec: data.spec, specTaskId: data.taskId });
+        const fnCtx: CodePanelFnContext = { name, inputs: data.spec.inputs };
+        setCodeView({ state: 'success', code: data.code ?? '', taskId: data.taskId, fn: fnCtx });
+        patchItem(sysKey, { text: undefined, spec: data.spec, specTaskId: data.taskId, code: data.code, fn: fnCtx });
         setPhase({ state: 'gate' });
         void pollLoop(data.taskId, sysKey);
         return;
       }
       setPublishTarget(null);
-      setCodeView(data.code ? { state: 'blocked', code: data.code, reason: data.reason ?? '' } : { state: 'error', reason: `发布失败：${data.reason ?? ''}` });
-      patchItem(sysKey, { text: `发布失败（${data.stage ?? 'request'}）：${data.reason ?? ''}`, error: true });
+      if (data.stage === 'ast' && data.code) {
+        // 被拒的是函数代码：留在函数面板标出问题行（发布没成功，还不算已注册）。
+        setCodeView({ state: 'blocked', code: data.code, reason: data.reason ?? '', fn: { name } });
+        patchItem(sysKey, { text: undefined, reviewFailed: true, reviewReason: data.reason, code: data.code });
+      } else {
+        setCodeView({ state: 'error', reason: `发布失败：${data.reason ?? ''}` });
+        patchItem(sysKey, { text: `发布失败（${data.stage ?? 'request'}）：${data.reason ?? ''}`, error: true });
+      }
       setPhase({ state: 'blocked', domain: 'scout' });
     } catch (err) {
       setPublishTarget(null);
@@ -630,13 +709,18 @@ export default function Home() {
               type="error"
               showIcon
               message="瓮城拦截"
-              description={`拦截域：${DOMAIN_LABELS.scout}审查 —— ${it.reviewReason ?? ''}（代码见中间栏）`}
+              description={`拦截域：${DOMAIN_LABELS.scout}审查 —— ${it.reviewReason ?? ''}${it.code ? '（代码见下方）' : ''}`}
             />
-          ) : it.outcome ? (
+          ) : null}
+          {it.reviewFailed && it.code ? <CodePeek code={it.code} label="被拦截的代码" /> : null}
+          {it.reviewFailed ? null : it.outcome ? (
             <ResultView outcome={it.outcome} caveats={it.caveats} />
           ) : (
             <Text type="secondary">{it.text ?? '摆渡与沙箱执行中…'}</Text>
           )}
+          {/* 一次性代码只读查看：中间栏只留给函数，这里的代码不可编辑、不可重跑——
+              想换做法改规格重新生成（上方规格卡），想长期复用走裁决卡的「注册为函数」。 */}
+          {it.code && !it.fn ? <CodePeek code={it.code} /> : null}
         </div>
       );
     }
@@ -653,18 +737,22 @@ export default function Home() {
             <VerdictCard verdict={it.verdict} />
           ) : null}
           <ResultView outcome={it.outcome} caveats={it.caveats} />
+          {it.code && !it.fn ? <CodePeek code={it.code} /> : null}
         </div>
       );
     }
     if (it.reviewFailed) {
-      // 代码展示已移至中间栏，气泡只保留拦截文案（FR-404）
+      // 被拦代码只读进气泡：中间栏只留给函数（FR-402 定位收窄）
       return (
-        <Alert
-          type="error"
-          showIcon
-          message="瓮城拦截"
-          description={`拦截域：${DOMAIN_LABELS.scout}审查 —— ${it.reviewReason ?? ''}（代码见中间栏）`}
-        />
+        <div>
+          <Alert
+            type="error"
+            showIcon
+            message="瓮城拦截"
+            description={`拦截域：${DOMAIN_LABELS.scout}审查 —— ${it.reviewReason ?? ''}`}
+          />
+          {it.code ? <CodePeek code={it.code} label="被拦截的代码" /> : null}
+        </div>
       );
     }
     if (it.timedOut) return <Text type="warning">{it.text}</Text>;
@@ -740,7 +828,13 @@ export default function Home() {
           overflow: 'hidden',
         }}
       >
-        <CodePanel view={codeView} onRun={(c) => void runEdited(c)} running={running} />
+        <CodePanel
+          view={codeView}
+          onRepublish={(c) => void republishVersion(c)}
+          republishing={republishing}
+          onTryCall={(p) => void tryCall(p)}
+          calling={calling}
+        />
       </div>
       {/* 右：对话流 + 输入区（FR-101） */}
       <div

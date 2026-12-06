@@ -22,13 +22,17 @@ import { SYSTEM_PROMPT, buildUserPrompt, buildRetryPrompt } from './prompt';
 import { reviewCode } from './ast-review';
 import { signAndDeliverRegister } from './sign-deliver';
 import { generateSpec } from './spec';
-import { getRecord, recordAsk } from './session-store';
+import { getLatestFunctionRecord, getRecord, recordAsk } from './session-store';
 
 export type PublishStage = 'request' | 'record' | 'plan' | 'spec' | 'llm' | 'ast' | 'sign' | 'size';
 
 export type PublishResult =
   | { ok: true; taskId: string; fnName: string; code: string; spec: AlgorithmSpec }
   | { ok: false; stage: PublishStage; reason: string; code?: string };
+
+export type RepublishResult =
+  | { ok: true; taskId: string; fnName: string; code: string; spec: AlgorithmSpec | null }
+  | { ok: false; stage: 'request' | 'record' | 'ast' | 'sign' | 'size'; reason: string; code?: string };
 
 /** 函数名规则与注册表 manifest.name / parseRegisterEnvelope 同一条：2-64 位小写字母、
  *  数字或连字符。前端传大写就静默转小写？不行——函数名是长期对外承诺，拼错的
@@ -139,6 +143,8 @@ export async function publishFunction(input: {
         conversationId: record.conversationId,
         intent: record.intent,
         spec,
+        fnName,
+        manifest: envelope.manifest,
       });
       return { ok: true, taskId: delivery.taskId, fnName, code, spec };
     } catch (err) {
@@ -151,4 +157,66 @@ export async function publishFunction(input: {
     reason: `${lastFailure?.reason ?? '生成失败'}（重试后仍未通过）`,
     code: lastFailure?.code,
   };
+}
+
+/** 改函数代码重发新版本（B 路径调试：人在面板上改了已注册函数的代码）。
+ *
+ *  与 publishFunction 的关键差异：**manifest 原样沿用留档，不从新代码重拼**。
+ *  函数对外承诺的入参、输出契约、边界声明是上次注册时的长期承诺——改代码改的是
+ *  实现方式，不是契约；想改契约该走「按新规格重新发布」的完整链路（走裁决与探针），
+ *  而不是在调试面板上顺手把承诺也换了。版本由注册表按同名额递增。
+ *
+ *  依据同样全取服务端留档：getLatestFunctionRecord 拿最近一次注册成功的轮次，
+ *  从未注册成功过的函数名一律拒绝。 */
+export async function republishFunction(input: {
+  fnName: string;
+  code: string;
+  conversationId?: string | null;
+}): Promise<RepublishResult> {
+  const fnName = input.fnName.trim();
+  const code = input.code.trim();
+  if (!fnName || !code) return { ok: false, stage: 'request', reason: 'fnName 与 code 均不能为空' };
+  if (!FN_NAME_RE.test(fnName)) {
+    return { ok: false, stage: 'request', reason: '函数名须为 2-64 位小写字母、数字或连字符' };
+  }
+
+  const latest = getLatestFunctionRecord(fnName);
+  if (!latest) {
+    return { ok: false, stage: 'record', reason: `函数 ${fnName} 没有注册成功的留档，不能凭空发新版本` };
+  }
+
+  // 新代码必须过同一条 AST 审查：调试入口不放行任何注册链路不放行的东西。
+  const review = reviewCode(code);
+  if (!review.ok) {
+    return { ok: false, stage: 'ast', reason: review.reason, code };
+  }
+
+  // specId 换新：这次注册对应的是「新实现、同一契约」，追溯链上是一个新制品节点。
+  const envelope = {
+    kind: 'register' as const,
+    specId: `spec-${randomUUID()}`,
+    code,
+    manifest: latest.manifest,
+  };
+  const bytes = Buffer.byteLength(JSON.stringify(envelope), 'utf8');
+  if (bytes > LIMITS.maxTaskBytes) {
+    return { ok: false, stage: 'size', reason: `注册信封超出摆渡上限（${LIMITS.maxTaskBytes} 字节）`, code };
+  }
+  try {
+    const delivery = signAndDeliverRegister(envelope);
+    recordAsk({
+      taskId: delivery.taskId,
+      question: `修订函数 ${fnName}（重发新版本）`,
+      code,
+      source: 'edited',
+      conversationId: input.conversationId ?? latest.record.conversationId,
+      intent: latest.record.intent,
+      spec: latest.record.spec,
+      fnName,
+      manifest: latest.manifest,
+    });
+    return { ok: true, taskId: delivery.taskId, fnName, code, spec: latest.record.spec };
+  } catch (err) {
+    return { ok: false, stage: 'sign', reason: err instanceof Error ? err.message : String(err), code };
+  }
 }
