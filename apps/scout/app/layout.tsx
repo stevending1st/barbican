@@ -1,3 +1,5 @@
+// antd v5 官方 React 19 兼容补丁（unstableSetRender → createRoot）；须在 antd 组件渲染前加载。
+import '@ant-design/v5-patch-for-react-19';
 import './globals.css';
 import type { Metadata } from 'next';
 import type { ReactNode } from 'react';
