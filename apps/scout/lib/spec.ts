@@ -25,7 +25,8 @@ export const SPEC_SYSTEM_PROMPT = [
   '你是算法规格设计器。把已确认的需求翻译成与编程语言无关的算法规格，只输出 JSON，不要解释、不要 markdown 围栏。',
   '输出字段：',
   '{',
-  '  "inputs": [{ "name": "参数名", "type": "string|number|boolean", "required": true, "description": "说明" }],',
+  '  "inputs": [{ "name": "参数名", "type": "string|number|boolean", "required": true, "description": "说明",',
+  '               "minimum": 1, "maximum": 20, "integer": true, "enum": ["降序", "升序"], "maxLength": 40 }],',
   '  "steps": [{ "order": 1, "action": "动词短语描述一步计算", "target": "作用对象（表/资源/中间量）" }],',
   '  "rules": [{ "when": "条件", "then": "结论", "else": "否则结论", "basis": "依据（口径、阈值来源）" }],',
   '  "outputSchema": [{ "name": "输出列名", "type": "string|number", "description": "该列含义" }],',
@@ -36,6 +37,9 @@ export const SPEC_SYSTEM_PROMPT = [
   '2. rules 的 basis 必须写清依据；没有依据的判定规则不要写。',
   '3. caveats 不得为空。写清「这个结论不能用来做什么」，而不是「本结论仅供参考」这种空话。',
   '4. 不得新增用户没要求的分析维度。规格是翻译，不是再创作。',
+  '5. 只要参数是数值，就必须写 minimum / maximum（能定整数就写 "integer": true）；取值可枚举的字符串参数写 "enum"。',
+  '   区间由执行侧强制，写漏了就只能靠函数代码自己兜底——那样「契约说什么」和「代码做什么」会分叉。',
+  '   约束只能写在对应类型上（string 不写 minimum，boolean 不写 enum），写错会导致规格被拒。',
 ].join('\n');
 
 interface SpecTemplate {

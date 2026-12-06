@@ -10,8 +10,9 @@ import type { FunctionManifest } from '@barbican/shared';
 
 const CODE = [
   "import { db, params } from '@barbican/cap';",
-  "const raw = Number(params.topN ?? 5);",
-  "const n = Number.isFinite(raw) ? Math.max(1, Math.min(Math.trunc(raw), 20)) : 5;",
+  "// 取值范围由契约强制（1~20 的整数），代码不再自己夹紧：",
+  "// 两处都夹会让审阅者分不清真正的边界在哪，也让调用方以为它要的 999999 生效了。",
+  "const n = params.topN ?? 5;",
   "const rows = await db.query(",
   "  'SELECT region AS 地区, COUNT(*) AS 资源数 FROM gov_resources GROUP BY region ORDER BY 资源数 DESC LIMIT ?',",
   "  [n],",
@@ -21,10 +22,20 @@ const CODE = [
 
 const manifest: FunctionManifest = {
   name: 'region-catalog-rank',
-  version: '1.0.0',
+  version: '1.1.0',
   summary: '按地区统计政务数据资源条数并取前 N 名',
   specId: 'spec-region-rank',
-  inputs: [{ name: 'topN', type: 'number', required: false, description: '返回前 N 个地区，1-20，默认 5' }],
+  inputs: [
+    {
+      name: 'topN',
+      type: 'number',
+      required: false,
+      description: '返回前 N 个地区，默认 5',
+      minimum: 1,
+      maximum: 20,
+      integer: true,
+    },
+  ],
   outputSchema: [
     { name: '地区', type: 'string', description: '省级行政区名' },
     { name: '资源数', type: 'number', description: '该地区可申请资源条数' },

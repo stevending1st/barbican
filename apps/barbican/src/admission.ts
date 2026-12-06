@@ -18,6 +18,7 @@ import {
   PIPELINE_LIMITS,
   SIDE_EFFECT_APIS,
   CAP_MODULE,
+  checkParamSpecs,
   type AdmissionCheck,
   type AdmissionResult,
   type FunctionManifest,
@@ -54,6 +55,11 @@ function checkManifest(manifest: FunctionManifest): AdmissionCheck {
   for (const p of manifest.inputs ?? []) {
     if (!p.name?.trim()) problems.push('存在无名参数');
     if (!['string', 'number', 'boolean'].includes(p.type)) problems.push(`参数 ${p.name} 类型非法：${p.type}`);
+  }
+  // 约束自洽性：`minimum > maximum`、给 string 写 minimum、重复参数名——
+  // 这些问题在执行期表现为「约束不生效」，而清单看上去是有约束的，比没写更误导人。
+  for (const issue of checkParamSpecs(manifest.inputs ?? [])) {
+    problems.push(`参数 ${issue.field}：${issue.reason}`);
   }
   return {
     id: 'manifest',

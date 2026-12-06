@@ -30,6 +30,10 @@ export interface ParamValidation {
   issues: ContractIssue[];
 }
 
+/** 约束关键词的上限：声明位本身也是输入（清单由模型/人填写），不能让它无限膨胀。 */
+const MAX_ENUM_SIZE = 20;
+const MAX_STRING_LENGTH = 4096;
+
 /** 值是否满足声明的参数类型。null/undefined 不在此判定（由必填性单独处理）。 */
 function matchesParamType(type: ParamSpec['type'], value: unknown): boolean {
   switch (type) {
@@ -43,6 +47,111 @@ function matchesParamType(type: ParamSpec['type'], value: unknown): boolean {
     default:
       return false;
   }
+}
+
+/** 按码点计长：中文按 1 个字符算，避免 `[...s].length` 与 `s.length` 的差异把中文参数
+ *  的限制放宽或收紧一倍——长度限制是对人的承诺，口径必须写死。 */
+function codePointLength(s: string): number {
+  return [...s].length;
+}
+
+/** 把约束压成一句可读文本，用于错误消息与提示词。无约束时返回空串。 */
+export function describeParamConstraints(spec: ParamSpec): string {
+  const parts: string[] = [];
+  if (spec.enum && spec.enum.length > 0) {
+    const shown = spec.enum.slice(0, 6).map((v) => String(v));
+    parts.push(`取值范围 ${shown.join(' / ')}${spec.enum.length > shown.length ? ` 等 ${spec.enum.length} 项` : ''}`);
+  }
+  if (spec.type === 'number') {
+    if (spec.integer) parts.push('必须为整数');
+    if (spec.minimum !== undefined && spec.maximum !== undefined) parts.push(`${spec.minimum} ~ ${spec.maximum}`);
+    else if (spec.minimum !== undefined) parts.push(`不小于 ${spec.minimum}`);
+    else if (spec.maximum !== undefined) parts.push(`不大于 ${spec.maximum}`);
+  }
+  if (spec.type === 'string' && spec.maxLength !== undefined) parts.push(`长度不超过 ${spec.maxLength}`);
+  return parts.join('；');
+}
+
+/** 校验**声明本身**是否自洽（不是校验入参值）。
+ *
+ *  为什么需要这一层：约束与类型错配时（给 string 写 minimum、给 boolean 写 enum），执行期
+ *  的值检查永远不会命中，于是清单写着「≤20」而实际毫无约束——这种「看起来有约束」的失效
+ *  比不写约束更危险，因为它会让审阅者停止怀疑。所以清单自相矛盾必须在准入期就拒掉，
+ *  不能留到执行期静默忽略。 */
+export function checkParamSpecs(inputs: readonly ParamSpec[]): ContractIssue[] {
+  const issues: ContractIssue[] = [];
+  const seen = new Set<string>();
+  for (const spec of inputs) {
+    const field = spec.name || '(无名参数)';
+    if (!spec.name || !PARAM_NAME_RE.test(spec.name) || UNSAFE_PARAM_NAMES.has(spec.name)) {
+      issues.push({ field, reason: '参数名不合法' });
+    }
+    if (seen.has(spec.name)) issues.push({ field, reason: '参数名重复' });
+    seen.add(spec.name);
+
+    const isNumber = spec.type === 'number';
+    const isString = spec.type === 'string';
+    if (!isNumber && !isString && spec.type !== 'boolean') {
+      issues.push({ field, reason: `类型非法：${spec.type}` });
+      continue;
+    }
+
+    for (const key of ['minimum', 'maximum'] as const) {
+      const v = spec[key];
+      if (v === undefined) continue;
+      if (!isNumber) issues.push({ field, reason: `${key} 只能用于 number 参数` });
+      else if (typeof v !== 'number' || !Number.isFinite(v)) issues.push({ field, reason: `${key} 必须是有限数` });
+    }
+    if (spec.minimum !== undefined && spec.maximum !== undefined && spec.minimum > spec.maximum) {
+      issues.push({ field, reason: `minimum(${spec.minimum}) 大于 maximum(${spec.maximum})` });
+    }
+    if (spec.integer !== undefined && !isNumber) {
+      issues.push({ field, reason: 'integer 只能用于 number 参数' });
+    }
+    if (spec.maxLength !== undefined) {
+      if (!isString) issues.push({ field, reason: 'maxLength 只能用于 string 参数' });
+      else if (!Number.isInteger(spec.maxLength) || spec.maxLength <= 0 || spec.maxLength > MAX_STRING_LENGTH) {
+        issues.push({ field, reason: `maxLength 须为 1~${MAX_STRING_LENGTH} 的整数` });
+      }
+    }
+    if (spec.enum !== undefined) {
+      if (!Array.isArray(spec.enum) || spec.enum.length === 0) {
+        issues.push({ field, reason: 'enum 须为非空数组' });
+      } else if (spec.enum.length > MAX_ENUM_SIZE) {
+        issues.push({ field, reason: `enum 至多 ${MAX_ENUM_SIZE} 项` });
+      } else if (spec.type === 'boolean') {
+        issues.push({ field, reason: 'enum 不用于 boolean 参数（本就没有第三态）' });
+      } else {
+        const expected = spec.type;
+        const bad = spec.enum.find((v) => (expected === 'number' ? !matchesParamType('number', v) : typeof v !== 'string'));
+        if (bad !== undefined) issues.push({ field, reason: `enum 项 ${String(bad)} 与类型 ${spec.type} 不符` });
+        else if (new Set(spec.enum.map((v) => String(v))).size !== spec.enum.length) {
+          issues.push({ field, reason: 'enum 存在重复项' });
+        }
+      }
+    }
+  }
+  return issues;
+}
+
+/** 值是否落在声明的约束内。返回 null 表示通过。 */
+function checkValueConstraints(spec: ParamSpec, value: unknown): string | null {
+  if (spec.enum && spec.enum.length > 0) {
+    // 严格相等：不因 `1` 与 `'1'` 相似就放行——枚举的意义是封闭，不是模糊匹配。
+    if (!spec.enum.some((allowed) => allowed === value)) {
+      return `取值不在允许集合内（${describeParamConstraints(spec)}）`;
+    }
+  }
+  if (typeof value === 'number') {
+    if (spec.integer && !Number.isInteger(value)) return `要求整数，收到 ${value}`;
+    if (spec.minimum !== undefined && value < spec.minimum) return `小于下界 ${spec.minimum}`;
+    if (spec.maximum !== undefined && value > spec.maximum) return `大于上界 ${spec.maximum}`;
+  }
+  if (typeof value === 'string' && spec.maxLength !== undefined) {
+    const len = codePointLength(value);
+    if (len > spec.maxLength) return `长度 ${len} 超过上限 ${spec.maxLength}`;
+  }
+  return null;
 }
 
 /** 按契约校验入参。返回问题清单而非抛错：调用方需要看到全部不符项，一次改完。 */
@@ -71,7 +180,12 @@ export function validateParams(inputs: readonly ParamSpec[], params: unknown): P
     if (!matchesParamType(spec.type, raw)) {
       const actual = Array.isArray(raw) ? 'array' : typeof raw;
       issues.push({ field: spec.name, reason: `类型不符：期望 ${spec.type}，收到 ${actual}` });
+      continue;
     }
+    // 形态对了才查取值：类型都不符时报「超过上限」会误导调用方去调数字，
+    // 而它真正的问题是给了一个字符串。
+    const violation = checkValueConstraints(spec, raw);
+    if (violation) issues.push({ field: spec.name, reason: violation });
   }
 
   // 未声明的参数一律拒绝：静默忽略会让调用方的拼写错误表现为「过滤生效但结果不对」，

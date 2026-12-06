@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import {
+  checkParamSpecs,
+  describeParamConstraints,
   formatIssues,
   validateOutput,
   validateParams,
@@ -91,6 +93,82 @@ void (async () => {
     // 一次返回全部问题：生成侧/调用方一次改完，而不是逐条试错。
     const multi = validateParams(inputs, { topN: 'x', extra: 1 });
     check('参数 一次收集多条问题', multi.issues.length >= 2, JSON.stringify(multi.issues));
+  }
+
+  // ─────────── 入参：取值范围（FR-607 ③） ───────────
+  {
+    const ranged: ParamSpec[] = [
+      { name: 'topN', type: 'number', required: false, description: '取前 N 名', minimum: 1, maximum: 20, integer: true },
+      { name: 'order', type: 'string', required: false, description: '排序方向', enum: ['desc', 'asc'] },
+      { name: 'region', type: 'string', required: false, description: '限定地区', maxLength: 2 },
+    ];
+
+    check('范围 区间内通过', validateParams(ranged, { topN: 3 }).ok, JSON.stringify(validateParams(ranged, { topN: 3 }).issues));
+    check('范围 边界值通过（含端点）', validateParams(ranged, { topN: 1 }).ok && validateParams(ranged, { topN: 20 }).ok);
+
+    const over = validateParams(ranged, { topN: 999999 });
+    check('范围 超上界被拒', !over.ok && over.issues.some((i) => i.reason.includes('大于上界 20')), JSON.stringify(over.issues));
+    const under = validateParams(ranged, { topN: 0 });
+    check('范围 低于下界被拒', !under.ok && under.issues.some((i) => i.reason.includes('小于下界 1')), JSON.stringify(under.issues));
+    const frac = validateParams(ranged, { topN: 2.5 });
+    check('范围 非整数被拒', !frac.ok && frac.issues.some((i) => i.reason.includes('要求整数')), JSON.stringify(frac.issues));
+
+    // 类型都不符时只报类型：报「超过上限」会让调用方去调数字，而它真正的问题是给了字符串。
+    const wrongType = validateParams(ranged, { topN: '25' });
+    check('范围 类型不符时不误报超限', wrongType.issues.length === 1 && wrongType.issues[0].reason.includes('类型不符'), JSON.stringify(wrongType.issues));
+
+    check('范围 enum 命中通过', validateParams(ranged, { order: 'asc' }).ok);
+    const outside = validateParams(ranged, { order: 'ASC' });
+    check('范围 enum 未命中被拒（大小写不猜）', !outside.ok && outside.issues.some((i) => i.reason.includes('允许集合')), JSON.stringify(outside.issues));
+
+    // 长度按码点计：中文按 1 个字符，「杭州」是 2 而不是 4（.length 会算成 2，emoji 会算成 2）。
+    check('范围 长度按码点计（中文）', validateParams(ranged, { region: '杭州' }).ok && !validateParams(ranged, { region: '杭州市' }).ok);
+    check('范围 长度按码点计（emoji）', validateParams([{ name: 't', type: 'string', required: false, description: '', maxLength: 1 }], { t: '🌾' }).ok);
+
+    // 未声明范围就是不管：范围是「声明位」，不是平台替人拍的上限。这条边界必须显式测出来，
+    // 否则容易误以为平台对一切数值都做了兜底。
+    const undeclaredRange: ParamSpec[] = [{ name: 'topN', type: 'number', required: false, description: '' }];
+    check('范围 未声明时不设上限', validateParams(undeclaredRange, { topN: 999999 }).ok);
+
+    // 声明自洽性：这些错误在执行期表现为「约束不生效」，比不写更危险。
+    check(
+      '声明 minimum>maximum 被拒',
+      checkParamSpecs([{ name: 'n', type: 'number', required: false, description: '', minimum: 5, maximum: 1 }]).some((i) =>
+        i.reason.includes('大于'),
+      ),
+    );
+    check(
+      '声明 给 string 写 minimum 被拒',
+      checkParamSpecs([{ name: 's', type: 'string', required: false, description: '', minimum: 1 }]).some((i) =>
+        i.reason.includes('只能用于 number'),
+      ),
+    );
+    check(
+      '声明 给 boolean 写 enum 被拒',
+      checkParamSpecs([{ name: 'b', type: 'boolean', required: false, description: '', enum: ['true'] }]).some((i) =>
+        i.reason.includes('不用于 boolean'),
+      ),
+    );
+    check(
+      '声明 enum 项与类型不符被拒',
+      checkParamSpecs([{ name: 'n', type: 'number', required: false, description: '', enum: ['a'] }]).length > 0,
+    );
+    check(
+      '声明 参数名重复被拒',
+      checkParamSpecs([
+        { name: 'n', type: 'number', required: false, description: '' },
+        { name: 'n', type: 'string', required: false, description: '' },
+      ]).some((i) => i.reason.includes('重复')),
+    );
+    check(
+      '声明 合法清单无问题',
+      checkParamSpecs([{ name: 'n', type: 'number', required: false, description: '', minimum: 1, maximum: 20, integer: true }])
+        .length === 0,
+    );
+    check(
+      '声明 约束可读化',
+      describeParamConstraints({ name: 'n', type: 'number', required: false, description: '', minimum: 1, maximum: 20, integer: true }).includes('1 ~ 20'),
+    );
   }
 
   // ─────────── 结果：列齐、缺列、多列、类型、空结果 ───────────

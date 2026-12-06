@@ -21,6 +21,7 @@ import {
   type SubjectKind,
   type UsageScope,
 } from './pipeline.js';
+import { checkParamSpecs, describeParamConstraints, formatIssues } from './contract.js';
 
 // ───────────────────────────── 标签（界面与反问共用） ─────────────────────────────
 
@@ -135,6 +136,11 @@ const cleanStringList = (v: unknown, maxItems = 12, maxLen = 160): string[] => {
     .filter((x) => x !== '')
     .slice(0, maxItems);
 };
+
+/** 约束字段的收窄：只接受有限数。模型常把范围写成字符串（"1-20"），这种写法不猜，
+ *  直接当未提供——猜错的区间会在执行期拦掉本该通过的调用，比没有区间更糟。 */
+const cleanNumber = (v: unknown): number | undefined =>
+  typeof v === 'number' && Number.isFinite(v) ? v : undefined;
 
 /** 把模型返回的 JSON（unknown）收成草稿。
  *  两处刻意保守：不认识的值一律丢弃（不猜最近似项）；usage 只进 proposedUsage。 */
@@ -327,7 +333,33 @@ export function normalizeAlgorithmSpec(
     if (type !== 'string' && type !== 'number' && type !== 'boolean') {
       return { ok: false, reason: `参数 ${name} 的 type 非法（仅 string/number/boolean）` };
     }
-    inputs.push({ name, type, required: p.required === true, description: cleanString(p.description, 200) ?? '' });
+    // 约束字段逐项收窄后交给 checkParamSpecs 统一判自洽：非法区间、类型错配（给 string
+    // 写 minimum）都在这里被拒，而不是留到执行期静默失效。
+    const enumRaw = Array.isArray(p.enum) ? p.enum : undefined;
+    const enumValues = enumRaw?.filter(
+      (v): v is string | number => typeof v === 'string' || (typeof v === 'number' && Number.isFinite(v)),
+    );
+    const spec: ParamSpec = {
+      name,
+      type,
+      required: p.required === true,
+      description: cleanString(p.description, 200) ?? '',
+    };
+    const minimum = cleanNumber(p.minimum);
+    const maximum = cleanNumber(p.maximum);
+    const maxLength = cleanNumber(p.maxLength);
+    if (minimum !== undefined) spec.minimum = minimum;
+    if (maximum !== undefined) spec.maximum = maximum;
+    if (maxLength !== undefined) spec.maxLength = maxLength;
+    if (p.integer === true) spec.integer = true;
+    if (enumValues && enumValues.length > 0) spec.enum = enumValues.slice(0, 20);
+    inputs.push(spec);
+  }
+  // 声明自洽性单列一步：重复名、`minimum > maximum`、约束与类型错配，都是「清单看起来
+  // 有约束、实际不会生效」的来源，必须当场拒。
+  const specIssues = checkParamSpecs(inputs);
+  if (specIssues.length > 0) {
+    return { ok: false, reason: `参数声明自相矛盾：${formatIssues(specIssues)}` };
   }
 
   const stepsRaw = Array.isArray(src.steps) ? src.steps : [];
@@ -382,6 +414,15 @@ export function renderSpecForPrompt(spec: AlgorithmSpec): string {
   const lines = [
     '以下算法规格已由人确认，代码只允许逐条翻译它，不得增加、删减或改写规则：',
     `目标：${spec.steps.map((s) => s.action).join(' → ')}`,
+    ...(spec.inputs.length
+      ? [
+          '入参（读 `params`，约束由执行侧强制，代码里不要重复夹紧）：',
+          ...spec.inputs.map((p) => {
+            const c = describeParamConstraints(p);
+            return `  - ${p.name}（${p.type}${p.required ? '，必填' : '，可选'}）${c ? `：${c}` : ''}${p.description ? `；${p.description}` : ''}`;
+          }),
+        ]
+      : []),
     '步骤：',
     ...spec.steps.map((s) => `  ${s.order}. ${s.action}${s.target ? `（对象：${s.target}）` : ''}`),
     ...(spec.rules.length

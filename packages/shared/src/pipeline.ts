@@ -107,11 +107,29 @@ export interface FeasibilityVerdict {
 
 // ───────────────────────────── 段 3：算法规格 ─────────────────────────────
 
+/** 参数声明。除形态外还要能声明**取值范围**——只校验形态时，`topN: 999999` 是合法入参，
+ *  函数只能自己在代码里兜底（`Math.min(n, 20)`），于是「契约说什么」和「代码做什么」再次分叉：
+ *  审阅者看契约以为上限是开放的，实际被代码悄悄夹紧，调用方则以为它要的 999999 生效了。
+ *
+ *  约束关键词刻意对齐 JSON Schema（`minimum` / `maximum` / `enum` / `maxLength`），
+ *  不另造一套词表：模型对这套词最熟，人也一眼能读懂。
+ *  约束只在**声明了对应类型**时才有意义，错配（如给 string 写 minimum）属清单自相矛盾，
+ *  由 `checkParamSpecs` 在准入期拒绝，不在执行期静默忽略。 */
 export interface ParamSpec {
   name: string;
   type: 'string' | 'number' | 'boolean';
   required: boolean;
   description: string;
+  /** 数值下界（含）。仅 `type='number'` 有效。 */
+  minimum?: number;
+  /** 数值上界（含）。仅 `type='number'` 有效，须 ≥ `minimum`。 */
+  maximum?: number;
+  /** 是否必须为整数。仅 `type='number'` 有效。 */
+  integer?: boolean;
+  /** 封闭取值集合。声明后集合外的值一律拒绝（`string` / `number` 适用，至多 20 项）。 */
+  enum?: (string | number)[];
+  /** 字符串长度上限（按 Unicode 码点计，中文按 1 个字符算）。仅 `type='string'` 有效。 */
+  maxLength?: number;
 }
 
 export interface SchemaField {
