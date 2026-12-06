@@ -1,11 +1,13 @@
 'use client';
 
-/** 主界面（FR-101/401~404）：左侧对话流 + 右侧状态面板。
+/** 主界面（FR-101/401~404）：左侧对话流 + 右侧状态面板 + 设置入口（/settings 运行时模型配置）。
  *  提交后 POST /api/ask 同步返回 taskId，随后以 500ms 间隔轮询 GET /api/result/{taskId}
  *  （≤15s，限额均取自 shared LIMITS）；状态面板的域推进按时间推断（协议无逐域进度
  *  通道，gate 阶段时长 ≈ 签名配对等待 + 摆渡延迟，见 GATE_PHASE_MS）。 */
 import { useRef, useState, type ReactNode } from 'react';
 import { Alert, Button, Input, Typography } from 'antd';
+import Link from 'next/link';
+import { loadLlmOverride } from '@/lib/llm-config';
 import { DOMAIN_LABELS, LIMITS, type TaskOutcome } from '@barbican/shared';
 import type { PipelineResult } from '@/lib/pipeline'; // type-only：不进客户端 bundle
 import { StatusPanel, type TaskPhase } from './components/StatusPanel';
@@ -94,7 +96,8 @@ export default function Home() {
       const res = await fetch('/api/ask', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ question }),
+        // llm = UI 运行时 override（事件时读取 localStorage，无 hydration 问题；未配置时省略字段）。
+        body: JSON.stringify({ question, llm: loadLlmOverride() ?? undefined }),
       });
       const data = (await res.json()) as PipelineResult;
       if (data.ok) {
@@ -225,13 +228,31 @@ export default function Home() {
       </div>
       {/* 右：题头 + 状态面板（FR-401） */}
       <div style={{ width: 280, flexShrink: 0, display: 'flex', flexDirection: 'column', gap: 12 }}>
-        <div style={{ background: '#fff', borderRadius: 8, border: '1px solid #f0f0f0', padding: '12px 16px' }}>
-          <Title level={5} style={{ margin: 0 }}>
-            瓮城 Barbican
-          </Title>
-          <Text type="secondary" style={{ fontSize: 12 }}>
-            让 AI 的代码进得来，让企业的数据出不去
-          </Text>
+        <div
+          style={{
+            background: '#fff',
+            borderRadius: 8,
+            border: '1px solid #f0f0f0',
+            padding: '12px 16px',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'flex-start',
+            gap: 8,
+          }}
+        >
+          <div>
+            <Title level={5} style={{ margin: 0 }}>
+              瓮城 Barbican
+            </Title>
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              让 AI 的代码进得来，让企业的数据出不去
+            </Text>
+          </div>
+          <Link href="/settings">
+            <Button type="text" size="small" style={{ padding: '0 8px', fontSize: 12 }}>
+              ⚙ 设置
+            </Button>
+          </Link>
         </div>
         <StatusPanel phase={phase} />
       </div>
