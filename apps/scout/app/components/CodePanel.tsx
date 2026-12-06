@@ -1,19 +1,33 @@
 'use client';
 
-/** 代码面板（FR-402）：折叠（默认收起）+ 语法高亮 + 一键复制；静态审查失败红框标注。
+/** 中间代码编辑器面板（FR-402）：深色编辑器风格——行号 + 轻量语法高亮 + 一键复制。
+ *  五态：empty（尚未生成）/ pending（生成中）/ success（审查通过·已签名投递）/
+ *  blocked（静态审查拦截·红色原因条）/ error（生成或提交失败）。
  *  轻量高亮：有序主正则（注释 → 字符串 → 关键字 → 数字）分词后渲染为 React 元素
- *  （零依赖、XSS 安全——不经 innerHTML）；升级路径：需要更丰富高亮时可换 prism/shiki，
- *  面板结构不变。 */
-import { useState, type ReactNode } from 'react';
-import { Button, Collapse, Typography } from 'antd';
+ *  （零依赖、XSS 安全——不经 innerHTML）；升级路径：需要更丰富高亮时可换 prism/shiki，面板结构不变。
+ *  行号对齐约定：gutter 与代码区共用 lineHeight（20px）与顶部 padding（8px）；代码区 white-space: pre 不折行，
+ *  gutter 以 sticky left 固定，横向滚动时行号保持可见。 */
+import { useState, type CSSProperties, type ReactNode } from 'react';
+import { Button, Spin, Typography } from 'antd';
 
 const { Text } = Typography;
 
+/** 中间栏数据源（page.tsx 每轮提交写入；CodePanel 只负责渲染）。 */
+export interface CodePanelView {
+  state: 'empty' | 'pending' | 'success' | 'blocked' | 'error';
+  code?: string;
+  reason?: string;
+  taskId?: string;
+}
+
+const MONO = 'ui-monospace, Consolas, Menlo, monospace';
+const LINE_HEIGHT = 20;
+
 const TOKEN_COLORS = {
-  comment: '#6a737d',
-  string: '#a31515',
-  keyword: '#0000ff',
-  number: '#098655',
+  comment: '#6a9955',
+  string: '#ce9178',
+  keyword: '#569cd6',
+  number: '#b5cea9',
 } as const;
 
 // 有序主正则：注释 → 字符串（单/双/反引号）→ 关键字 → 数字；各分支均至少消费 1 字符，无死循环。
@@ -47,8 +61,53 @@ function highlight(code: string): ReactNode[] {
   return parts;
 }
 
-export function CodePanel({ code, reviewFailed }: { code: string; reviewFailed?: boolean }) {
+/** pending / error / empty 三种正文占位的公共样式（深色面板居中）。 */
+const CENTER_STYLE: CSSProperties = {
+  flex: 1,
+  minHeight: 0,
+  display: 'flex',
+  flexDirection: 'column',
+  alignItems: 'center',
+  justifyContent: 'center',
+  gap: 10,
+  background: '#1e1e1e',
+  padding: 16,
+  textAlign: 'center',
+};
+
+/** 头部状态徽标：按 state 给文案（深色底对比色）。 */
+function stateBadge(view: CodePanelView): ReactNode {
+  switch (view.state) {
+    case 'pending':
+      return (
+        <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <Spin size="small" />
+          <Text style={{ color: '#d4d4d4', fontSize: 12 }}>斥候生成中…</Text>
+        </span>
+      );
+    case 'success':
+      return (
+        <span style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+          <Text style={{ color: '#4ec968', fontSize: 12 }}>审查通过 · 已签名投递</Text>
+          {view.taskId ? (
+            <Text style={{ color: '#6e7681', fontSize: 12, fontFamily: MONO }}>{view.taskId.slice(0, 8)}</Text>
+          ) : null}
+        </span>
+      );
+    case 'blocked':
+      return <Text style={{ color: '#ff7875', fontSize: 12 }}>静态审查拦截</Text>;
+    case 'error':
+      return <Text style={{ color: '#ff7875', fontSize: 12 }}>生成失败</Text>;
+    default:
+      return <Text style={{ color: '#6e7681', fontSize: 12 }}>尚未生成</Text>;
+  }
+}
+
+export function CodePanel({ view }: { view: CodePanelView }) {
   const [copied, setCopied] = useState(false);
+  const code = view.code ?? ''; // 空串 = 无可展示代码（blocked 缺 code 的兜底）
+  const hasCode = code.length > 0;
+  const lines = code.split('\n');
 
   const copy = async (): Promise<void> => {
     try {
@@ -61,37 +120,106 @@ export function CodePanel({ code, reviewFailed }: { code: string; reviewFailed?:
   };
 
   return (
-    <Collapse
-      style={reviewFailed ? { borderColor: '#ff4d4f' } : undefined}
-      items={[
-        {
-          key: 'code',
-          label: reviewFailed ? <Text type="danger">生成代码（已被拦截）</Text> : '生成代码',
-          children: (
-            <div>
-              <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 8 }}>
-                <Button size="small" onClick={() => void copy()}>
-                  {copied ? '已复制' : '复制'}
-                </Button>
-              </div>
-              <pre
+    <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, background: '#1e1e1e' }}>
+      {/* 头部栏：文件名 + 状态徽标 + 复制 */}
+      <div
+        style={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          gap: 12,
+          padding: '8px 12px',
+          background: '#252526',
+          borderBottom: '1px solid #333',
+          flexShrink: 0,
+        }}
+      >
+        <span style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+          <Text style={{ color: '#d4d4d4', fontSize: 13, fontWeight: 600, fontFamily: MONO }}>generated.ts</Text>
+          {stateBadge(view)}
+        </span>
+        {hasCode ? (
+          <Button
+            type="text"
+            size="small"
+            style={{ color: '#d4d4d4', fontSize: 12, flexShrink: 0 }}
+            onClick={() => void copy()}
+          >
+            {copied ? '已复制' : '复制'}
+          </Button>
+        ) : null}
+      </div>
+
+      {/* 拦截原因条（红色，仅 blocked 且有原因时） */}
+      {view.state === 'blocked' && view.reason ? (
+        <div style={{ padding: '6px 12px', background: 'rgba(255, 77, 79, 0.12)', color: '#ff7875', fontSize: 12, flexShrink: 0 }}>
+          拦截原因：{view.reason}
+        </div>
+      ) : null}
+
+      {/* 正文：五态分支 */}
+      {view.state === 'pending' ? (
+        <div style={CENTER_STYLE}>
+          <Spin />
+          <Text style={{ color: '#d4d4d4', fontSize: 13 }}>斥候正在生成并审查…</Text>
+        </div>
+      ) : view.state === 'error' ? (
+        <div style={CENTER_STYLE}>
+          <Text style={{ color: '#ff7875', fontSize: 13, maxWidth: '80%', wordBreak: 'break-word' }}>{view.reason}</Text>
+        </div>
+      ) : !hasCode ? (
+        <div style={CENTER_STYLE}>
+          <Text style={{ color: '#8b8b8b', fontSize: 13, lineHeight: 1.8 }}>
+            在右侧发起提问，生成的代码将实时展示在这里
+            <br />
+            审查拦截时会以红色原因条标注
+          </Text>
+        </div>
+      ) : (
+        <div style={{ flex: 1, minHeight: 0, display: 'flex', overflow: 'auto', background: '#1e1e1e' }}>
+          <div
+            style={{
+              position: 'sticky',
+              left: 0,
+              flexShrink: 0,
+              padding: '8px 0',
+              background: '#1e1e1e',
+              borderRight: '1px solid #333',
+              userSelect: 'none',
+            }}
+          >
+            {lines.map((_, i) => (
+              <div
+                key={i}
                 style={{
-                  margin: 0,
-                  padding: 12,
-                  background: '#fafafa',
-                  border: '1px solid #eee',
-                  borderRadius: 6,
-                  overflowX: 'auto',
-                  fontSize: 13,
-                  lineHeight: 1.6,
+                  height: LINE_HEIGHT,
+                  lineHeight: `${LINE_HEIGHT}px`,
+                  padding: '0 10px',
+                  fontSize: 12,
+                  color: '#6e7681',
+                  fontFamily: MONO,
+                  textAlign: 'right',
                 }}
               >
-                <code style={{ fontFamily: 'ui-monospace, Consolas, Menlo, monospace' }}>{highlight(code)}</code>
-              </pre>
-            </div>
-          ),
-        },
-      ]}
-    />
+                {i + 1}
+              </div>
+            ))}
+          </div>
+          <pre
+            style={{
+              margin: 0,
+              padding: '8px 12px',
+              fontSize: 13,
+              lineHeight: `${LINE_HEIGHT}px`,
+              whiteSpace: 'pre',
+              color: '#d4d4d4',
+              fontFamily: MONO,
+            }}
+          >
+            <code>{highlight(code)}</code>
+          </pre>
+        </div>
+      )}
+    </div>
   );
 }

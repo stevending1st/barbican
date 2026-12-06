@@ -1,5 +1,5 @@
 /** 提交 API（FR-401 接口契约，为 M5 铺路）：POST /api/ask。
- *  成功同步返回 { ok: true, taskId }（前端据此轮询结果端点，结果端点 M5 落地）；
+ *  成功同步返回 { ok: true, taskId, code }（前端据此轮询结果端点，结果端点 M5 落地；code 供中间栏代码编辑器展示）；
  *  审查拦截/生成失败返回 { ok: false, stage, reason }（可读原因，FR-404 展示；
  *  审查拦截时不写 outbound）；畸形请求 400。
  *  可选 llm 字段 = UI 运行时模型 override（见 lib/llm-config.ts）：免重启即生效；

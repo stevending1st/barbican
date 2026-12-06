@@ -1,17 +1,18 @@
 'use client';
 
-/** 主界面（FR-101/401~404）：左侧对话流 + 右侧状态面板 + 设置入口（/settings 运行时模型配置）。
- *  提交后 POST /api/ask 同步返回 taskId，随后以 500ms 间隔轮询 GET /api/result/{taskId}
+/** 主界面（FR-101/401~404）：三栏布局——左：站点标题 + 模型设置入口 + 域状态面板（FR-401）；
+ *  中：代码编辑器面板（最新生成/被拦截代码，FR-402）；右：对话流 + 输入区（FR-101）。
+ *  提交后 POST /api/ask 同步返回 taskId + code，随后以 500ms 间隔轮询 GET /api/result/{taskId}
  *  （≤15s，限额均取自 shared LIMITS）；状态面板的域推进按时间推断（协议无逐域进度
  *  通道，gate 阶段时长 ≈ 签名配对等待 + 摆渡延迟，见 GATE_PHASE_MS）。 */
-import { useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Alert, Button, Input, Typography } from 'antd';
 import Link from 'next/link';
 import { loadLlmOverride } from '@/lib/llm-config';
 import { DOMAIN_LABELS, LIMITS, type TaskOutcome } from '@barbican/shared';
 import type { PipelineResult } from '@/lib/pipeline'; // type-only：不进客户端 bundle
 import { StatusPanel, type TaskPhase } from './components/StatusPanel';
-import { CodePanel } from './components/CodePanel';
+import { CodePanel, type CodePanelView } from './components/CodePanel';
 import { ResultView } from './components/ResultView';
 
 const { TextArea } = Input;
@@ -22,7 +23,6 @@ interface ChatItem {
   role: 'user' | 'system';
   text?: string;
   error?: boolean;
-  code?: string;
   reviewFailed?: boolean;
   reviewReason?: string;
   outcome?: TaskOutcome;
@@ -41,6 +41,12 @@ export default function Home() {
   const [input, setInput] = useState('');
   const cancelRef = useRef(0); // 轮询取消令牌：每提交新任务自增，旧轮询自动终止
   const keyRef = useRef(1);
+  const [uiConfigured, setUiConfigured] = useState(false); // 设置页是否已存 UI 配置；挂载后读取，避免 hydration 不一致
+  const [codeView, setCodeView] = useState<CodePanelView>({ state: 'empty' }); // 中间代码编辑器数据源
+
+  useEffect(() => {
+    setUiConfigured(loadLlmOverride() !== null);
+  }, []);
 
   const pushItem = (item: Omit<ChatItem, 'key'>): number => {
     const key = keyRef.current++;
@@ -89,6 +95,7 @@ export default function Home() {
     cancelRef.current += 1; // 取消进行中的轮询
     setBusy(true);
     setInput('');
+    setCodeView({ state: 'pending' }); // 中间栏先进入生成态
     pushItem({ role: 'user', text: question });
     const sysKey = pushItem({ role: 'system', text: `${DOMAIN_LABELS.scout}正在探查…` });
     setPhase({ state: 'submitting' });
@@ -101,24 +108,26 @@ export default function Home() {
       });
       const data = (await res.json()) as PipelineResult;
       if (data.ok) {
+        setCodeView({ state: 'success', code: data.code, taskId: data.taskId });
         patchItem(sysKey, { text: undefined }); // 撤下占位文案，等待轮询结果
         setPhase({ state: 'gate' });
         void pollLoop(data.taskId, sysKey);
         return;
       }
       if (data.stage === 'ast') {
-        // FR-404 拦截事件 + FR-402 红框代码回显
-        patchItem(sysKey, { text: undefined, code: data.code, reviewFailed: true, reviewReason: data.reason });
+        // FR-404 拦截事件：气泡只留 Alert 文案，代码 + 原因进中间栏（FR-402）
+        setCodeView({ state: 'blocked', code: data.code, reason: data.reason });
+        patchItem(sysKey, { text: undefined, reviewFailed: true, reviewReason: data.reason });
         setPhase({ state: 'blocked', domain: 'scout' });
       } else {
+        setCodeView({ state: 'error', reason: `生成失败（${data.stage}）：${data.reason}` });
         patchItem(sysKey, { text: `生成失败（${data.stage}）：${data.reason}`, error: true });
         setPhase({ state: 'blocked', domain: 'scout' });
       }
     } catch (err) {
-      patchItem(sysKey, {
-        text: `提交失败：${err instanceof Error ? err.message : String(err)}`,
-        error: true,
-      });
+      const reason = `提交失败：${err instanceof Error ? err.message : String(err)}`;
+      setCodeView({ state: 'error', reason });
+      patchItem(sysKey, { text: reason, error: true });
       setPhase({ state: 'blocked', domain: 'scout' });
     } finally {
       setBusy(false);
@@ -128,20 +137,14 @@ export default function Home() {
   const renderSystem = (it: ChatItem): ReactNode => {
     if (it.outcome) return <ResultView outcome={it.outcome} />;
     if (it.reviewFailed) {
+      // 代码展示已移至中间栏，气泡只保留拦截文案（FR-404）
       return (
-        <>
-          <Alert
-            type="error"
-            showIcon
-            message="瓮城拦截"
-            description={`拦截域：${DOMAIN_LABELS.scout}审查 —— ${it.reviewReason ?? ''}`}
-          />
-          {it.code ? (
-            <div style={{ marginTop: 12 }}>
-              <CodePanel code={it.code} reviewFailed />
-            </div>
-          ) : null}
-        </>
+        <Alert
+          type="error"
+          showIcon
+          message="瓮城拦截"
+          description={`拦截域：${DOMAIN_LABELS.scout}审查 —— ${it.reviewReason ?? ''}（代码见中间栏）`}
+        />
       );
     }
     if (it.timedOut) return <Text type="warning">{it.text}</Text>;
@@ -160,16 +163,64 @@ export default function Home() {
         background: '#f5f5f5',
       }}
     >
-      {/* 左：对话流（FR-101） */}
+      {/* 左：站点标题 + 模型设置入口 + 域状态（FR-401） */}
+      <div style={{ width: 280, flexShrink: 0, display: 'flex', flexDirection: 'column', gap: 12 }}>
+        <div style={{ background: '#fff', borderRadius: 8, border: '1px solid #f0f0f0', padding: '12px 16px' }}>
+          <Title level={5} style={{ margin: 0 }}>
+            瓮城 Barbican
+          </Title>
+          <Text type="secondary" style={{ fontSize: 12 }}>
+            让 AI 的代码进得来，让企业的数据出不去
+          </Text>
+          <div
+            style={{
+              marginTop: 10,
+              paddingTop: 8,
+              borderTop: '1px solid #f0f0f0',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: 8,
+            }}
+          >
+            <Link href="/settings">
+              <Button type="text" size="small" style={{ padding: '0 4px', fontSize: 12, height: 'auto' }}>
+                模型设置
+              </Button>
+            </Link>
+            <Text type={uiConfigured ? 'success' : 'secondary'} style={{ fontSize: 12 }}>
+              {uiConfigured ? 'UI 配置生效中' : '跟随服务端默认'}
+            </Text>
+          </div>
+        </div>
+        <StatusPanel phase={phase} />
+      </div>
+      {/* 中：代码编辑器面板（FR-402，深色编辑器风格：行号 + 高亮 + 复制） */}
       <div
         style={{
           flex: 1,
+          minWidth: 0,
+          display: 'flex',
+          flexDirection: 'column',
+          background: '#1e1e1e',
+          borderRadius: 8,
+          border: '1px solid #f0f0f0',
+          overflow: 'hidden',
+        }}
+      >
+        <CodePanel view={codeView} />
+      </div>
+      {/* 右：对话流 + 输入区（FR-101） */}
+      <div
+        style={{
+          width: 440,
+          flexShrink: 0,
           display: 'flex',
           flexDirection: 'column',
           background: '#fff',
           borderRadius: 8,
           border: '1px solid #f0f0f0',
-          minWidth: 0,
+          overflow: 'hidden',
         }}
       >
         <div style={{ flex: 1, overflowY: 'auto', padding: 16, minHeight: 0 }}>
@@ -201,8 +252,9 @@ export default function Home() {
             </div>
           ))}
         </div>
-        {/* 底：输入区（FR-101 Enter 提交） */}
-        <div style={{ padding: 16, borderTop: '1px solid #f0f0f0' }}>
+        {/* 底：输入区（FR-101 Enter 提交）；TextArea maxLength 与服务端问题长度上限一致
+            （pipeline.ts MAX_QUESTION_LENGTH——该模块含服务端依赖，客户端不可导入） */}
+        <div style={{ padding: 16, borderTop: '1px solid #f0f0f0', background: '#fafafa' }}>
           <TextArea
             value={input}
             onChange={(e) => setInput(e.target.value)}
@@ -214,6 +266,7 @@ export default function Home() {
             }}
             placeholder="描述你的数据分析问题（Enter 发送，Shift+Enter 换行）"
             autoSize={{ minRows: 2, maxRows: 5 }}
+            maxLength={2000}
             disabled={busy}
           />
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 8 }}>
@@ -225,36 +278,6 @@ export default function Home() {
             </Button>
           </div>
         </div>
-      </div>
-      {/* 右：题头 + 状态面板（FR-401） */}
-      <div style={{ width: 280, flexShrink: 0, display: 'flex', flexDirection: 'column', gap: 12 }}>
-        <div
-          style={{
-            background: '#fff',
-            borderRadius: 8,
-            border: '1px solid #f0f0f0',
-            padding: '12px 16px',
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'flex-start',
-            gap: 8,
-          }}
-        >
-          <div>
-            <Title level={5} style={{ margin: 0 }}>
-              瓮城 Barbican
-            </Title>
-            <Text type="secondary" style={{ fontSize: 12 }}>
-              让 AI 的代码进得来，让企业的数据出不去
-            </Text>
-          </div>
-          <Link href="/settings">
-            <Button type="text" size="small" style={{ padding: '0 8px', fontSize: 12 }}>
-              ⚙ 设置
-            </Button>
-          </Link>
-        </div>
-        <StatusPanel phase={phase} />
       </div>
     </div>
   );

@@ -1,5 +1,5 @@
 /** 生成管线编排：问题 → Prompt → LLM 生成 → 代码清洗 → AST 审查（失败携带原因重试 1 次）
- *  → 签名落盘 outbound。审查拦截时返回可读原因、绝不写盘（FR-104）；
+ *  → 签名落盘 outbound。审查拦截时返回可读原因、绝不写盘（FR-104）；成功/拦截响应均携带 code 供前端代码面板展示；
  *  LLM 端点/配置类错误直接失败（非代码约定问题，重试无益）；重试机制对应 PRD 风险表。 */
 import { generateCode, stripFences, resolveLlm } from './llm';
 import type { LlmOverride } from './llm-config';
@@ -10,7 +10,7 @@ import { signAndDeliver } from './sign-deliver';
 export type PipelineStage = 'request' | 'llm' | 'ast' | 'sign';
 
 export type PipelineResult =
-  | { ok: true; taskId: string }
+  | { ok: true; taskId: string; code: string }
   | { ok: false; stage: PipelineStage; reason: string; code?: string };
 
 const MAX_QUESTION_LENGTH = 2000;
@@ -66,7 +66,7 @@ export async function runPipeline(rawQuestion: string, override?: LlmOverride): 
         const { taskId } = signAndDeliver(code);
         log(`生成代码已通过审查，签名投递（taskId: ${taskId}）：`);
         console.log(code); // PRD 6.2 场景 1：外网终端打印生成代码
-        return { ok: true, taskId };
+        return { ok: true, taskId, code }; // code 随响应回传：中间栏代码编辑器成功时也展示生成代码
       } catch (err) {
         const reason = err instanceof Error ? err.message : String(err);
         log(`签名与投递失败：${reason}`);
