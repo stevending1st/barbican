@@ -8,6 +8,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, Empty, Segmented, Table } from 'antd';
 import * as echarts from 'echarts';
 import { DOMAIN_LABELS, type DbRow, type TaskFailure, type TaskOutcome, type TaskSuccess } from '@barbican/shared';
+import { useTheme } from './ThemeProvider';
 
 type SeriesSpec = {
   kind: 'bar' | 'line';
@@ -46,15 +47,20 @@ function inferChart(rows: DbRow[]): ChartSpec {
 
 function EChart({ spec }: { spec: SeriesSpec }) {
   const ref = useRef<HTMLDivElement>(null);
+  const { mode } = useTheme();
+  const dark = mode === 'dark';
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
     const chart = echarts.init(el);
+    // 轴/线颜色随配色方案（echarts 默认深字浅底，暗色下对比度差）；mode 入依赖，换肤时重建图表。
+    const axisColor = dark ? '#a6a6a6' : '#6e7079';
+    const splitColor = dark ? '#333' : '#eee';
     chart.setOption({
       tooltip: {},
       grid: { left: 48, right: 16, top: 24, bottom: 56 },
-      xAxis: { type: 'category', data: spec.xData, axisLabel: { rotate: spec.xData.length > 8 ? 30 : 0 } },
-      yAxis: { type: 'value' },
+      xAxis: { type: 'category', data: spec.xData, axisLabel: { rotate: spec.xData.length > 8 ? 30 : 0, color: axisColor }, axisLine: { lineStyle: { color: splitColor } } },
+      yAxis: { type: 'value', axisLabel: { color: axisColor }, splitLine: { lineStyle: { color: splitColor } } },
       series: [{ type: spec.kind, data: spec.yData, smooth: spec.kind === 'line' ? true : undefined }],
     });
     const onResize = () => chart.resize();
@@ -63,7 +69,7 @@ function EChart({ spec }: { spec: SeriesSpec }) {
       window.removeEventListener('resize', onResize);
       chart.dispose();
     };
-  }, [spec]);
+  }, [spec, dark]);
   return <div ref={ref} style={{ height: 320, width: '100%' }} />;
 }
 

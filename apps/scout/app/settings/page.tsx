@@ -5,9 +5,11 @@
  *  留空字段回落服务端 env。API key 仅随请求发送、服务端不落存储（明文存于本机浏览器，仅本地演示）。
  *  localStorage 在 useEffect 中读取，避免 SSR/客户端首渲不一致。 */
 import { useEffect, useState } from 'react';
-import { Alert, Button, Card, Input, Select, Typography } from 'antd';
+import { Alert, Button, Card, Input, Segmented, Select, Typography } from 'antd';
 import Link from 'next/link';
 import { loadLlmOverride, saveLlmOverride, type LlmOverride } from '@/lib/llm-config';
+import { useTheme } from '../components/ThemeProvider';
+import type { ThemeMode } from '@/lib/theme';
 
 const { Text } = Typography;
 const { Password } = Input;
@@ -18,6 +20,11 @@ const PROVIDER_OPTIONS = [
   { value: 'openai', label: 'openai · OpenAI 兼容端点' },
 ];
 
+const THEME_OPTIONS: { label: string; value: ThemeMode }[] = [
+  { label: '亮色', value: 'light' },
+  { label: '暗色', value: 'dark' },
+];
+
 export default function SettingsPage() {
   const [provider, setProvider] = useState(''); // '' = 跟随服务端默认（不下发该字段）
   const [model, setModel] = useState('');
@@ -25,6 +32,7 @@ export default function SettingsPage() {
   const [apiKey, setApiKey] = useState('');
   const [loaded, setLoaded] = useState(false); // 挂载后读存储，避免 hydration 不一致
   const [saved, setSaved] = useState(false);
+  const { mode, setMode } = useTheme(); // 配色：ThemeProvider 上下文驱动 ConfigProvider + data-theme
 
   useEffect(() => {
     const stored = loadLlmOverride();
@@ -57,7 +65,7 @@ export default function SettingsPage() {
   };
 
   return (
-    <div style={{ padding: 16, minHeight: '100vh', boxSizing: 'border-box', background: '#f5f5f5' }}>
+    <div style={{ padding: 16, minHeight: '100vh', boxSizing: 'border-box', background: 'var(--bg-page)' }}>
       <div style={{ maxWidth: 640, margin: '0 auto' }}>
         <div style={{ marginBottom: 12 }}>
           <Link href="/">
@@ -140,6 +148,23 @@ export default function SettingsPage() {
               </div>
             </div>
           )}
+        </Card>
+        <Card
+          title={
+            <span style={{ display: 'flex', alignItems: 'baseline', gap: 8 }}>
+              配色方案
+              <Text type="secondary" style={{ fontSize: 12, fontWeight: 'normal' }}>亮 / 暗两套 · 即选即生效</Text>
+            </span>
+          }
+          size="small"
+          style={{ marginTop: 12 }}
+        >
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <Segmented value={mode} options={THEME_OPTIONS} onChange={(v) => setMode(v)} />
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              存于本浏览器（与模型设置同），刷新后保持；中间代码编辑器同样跟随方案（亮/暗两套编辑器变量）。
+            </Text>
+          </div>
         </Card>
       </div>
     </div>

@@ -1,6 +1,6 @@
 'use client';
 
-/** 中间代码编辑器面板（FR-402）：深色编辑器风格——行号 + 轻量语法高亮 + 一键复制。
+/** 中间代码编辑器面板（FR-402）：跟随配色的编辑器风格（亮/暗两套 --editor-* 变量，见 globals.css）——行号 + 轻量语法高亮 + 一键复制。
  *  五态：empty（尚未生成）/ pending（生成中）/ success（审查通过·已签名投递）/
  *  blocked（静态审查拦截·红色原因条）/ error（生成或提交失败）。
  *  轻量高亮：有序主正则（注释 → 字符串 → 关键字 → 数字）分词后渲染为 React 元素
@@ -24,10 +24,10 @@ const MONO = 'ui-monospace, Consolas, Menlo, monospace';
 const LINE_HEIGHT = 20;
 
 const TOKEN_COLORS = {
-  comment: '#6a9955',
-  string: '#ce9178',
-  keyword: '#569cd6',
-  number: '#b5cea9',
+  comment: 'var(--editor-token-comment)',
+  string: 'var(--editor-token-string)',
+  keyword: 'var(--editor-token-keyword)',
+  number: 'var(--editor-token-number)',
 } as const;
 
 // 有序主正则：注释 → 字符串（单/双/反引号）→ 关键字 → 数字；各分支均至少消费 1 字符，无死循环。
@@ -70,7 +70,7 @@ const CENTER_STYLE: CSSProperties = {
   alignItems: 'center',
   justifyContent: 'center',
   gap: 10,
-  background: '#1e1e1e',
+  background: 'var(--editor-bg)',
   padding: 16,
   textAlign: 'center',
 };
@@ -82,22 +82,22 @@ function stateBadge(view: CodePanelView): ReactNode {
       return (
         <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
           <Spin size="small" />
-          <Text style={{ color: '#d4d4d4', fontSize: 12 }}>斥候生成中…</Text>
+          <Text style={{ color: 'var(--editor-fg)', fontSize: 12 }}>斥候生成中…</Text>
         </span>
       );
     case 'success':
       return (
         <span style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-          <Text style={{ color: '#4ec968', fontSize: 12 }}>审查通过 · 已签名投递</Text>
+          <Text style={{ color: 'var(--editor-success-fg)', fontSize: 12 }}>审查通过 · 已签名投递</Text>
           {view.taskId ? (
             <Text style={{ color: '#6e7681', fontSize: 12, fontFamily: MONO }}>{view.taskId.slice(0, 8)}</Text>
           ) : null}
         </span>
       );
     case 'blocked':
-      return <Text style={{ color: '#ff7875', fontSize: 12 }}>静态审查拦截</Text>;
+      return <Text style={{ color: 'var(--editor-error-fg)', fontSize: 12 }}>静态审查拦截</Text>;
     case 'error':
-      return <Text style={{ color: '#ff7875', fontSize: 12 }}>生成失败</Text>;
+      return <Text style={{ color: 'var(--editor-error-fg)', fontSize: 12 }}>生成失败</Text>;
     default:
       return <Text style={{ color: '#6e7681', fontSize: 12 }}>尚未生成</Text>;
   }
@@ -120,7 +120,7 @@ export function CodePanel({ view }: { view: CodePanelView }) {
   };
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, background: '#1e1e1e' }}>
+    <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, background: 'var(--editor-bg)' }}>
       {/* 头部栏：文件名 + 状态徽标 + 复制 */}
       <div
         style={{
@@ -129,20 +129,20 @@ export function CodePanel({ view }: { view: CodePanelView }) {
           alignItems: 'center',
           gap: 12,
           padding: '8px 12px',
-          background: '#252526',
-          borderBottom: '1px solid #333',
+          background: 'var(--editor-header-bg)',
+          borderBottom: '1px solid var(--border-soft)',
           flexShrink: 0,
         }}
       >
         <span style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
-          <Text style={{ color: '#d4d4d4', fontSize: 13, fontWeight: 600, fontFamily: MONO }}>generated.ts</Text>
+          <Text style={{ color: 'var(--editor-fg)', fontSize: 13, fontWeight: 600, fontFamily: MONO }}>generated.ts</Text>
           {stateBadge(view)}
         </span>
         {hasCode ? (
           <Button
             type="text"
             size="small"
-            style={{ color: '#d4d4d4', fontSize: 12, flexShrink: 0 }}
+            style={{ color: 'var(--editor-fg)', fontSize: 12, flexShrink: 0 }}
             onClick={() => void copy()}
           >
             {copied ? '已复制' : '复制'}
@@ -152,7 +152,7 @@ export function CodePanel({ view }: { view: CodePanelView }) {
 
       {/* 拦截原因条（红色，仅 blocked 且有原因时） */}
       {view.state === 'blocked' && view.reason ? (
-        <div style={{ padding: '6px 12px', background: 'rgba(255, 77, 79, 0.12)', color: '#ff7875', fontSize: 12, flexShrink: 0 }}>
+        <div style={{ padding: '6px 12px', background: 'rgba(255, 77, 79, 0.12)', color: 'var(--editor-error-fg)', fontSize: 12, flexShrink: 0 }}>
           拦截原因：{view.reason}
         </div>
       ) : null}
@@ -161,11 +161,11 @@ export function CodePanel({ view }: { view: CodePanelView }) {
       {view.state === 'pending' ? (
         <div style={CENTER_STYLE}>
           <Spin />
-          <Text style={{ color: '#d4d4d4', fontSize: 13 }}>斥候正在生成并审查…</Text>
+          <Text style={{ color: 'var(--editor-fg)', fontSize: 13 }}>斥候正在生成并审查…</Text>
         </div>
       ) : view.state === 'error' ? (
         <div style={CENTER_STYLE}>
-          <Text style={{ color: '#ff7875', fontSize: 13, maxWidth: '80%', wordBreak: 'break-word' }}>{view.reason}</Text>
+          <Text style={{ color: 'var(--editor-error-fg)', fontSize: 13, maxWidth: '80%', wordBreak: 'break-word' }}>{view.reason}</Text>
         </div>
       ) : !hasCode ? (
         <div style={CENTER_STYLE}>
@@ -176,15 +176,15 @@ export function CodePanel({ view }: { view: CodePanelView }) {
           </Text>
         </div>
       ) : (
-        <div style={{ flex: 1, minHeight: 0, display: 'flex', overflow: 'auto', background: '#1e1e1e' }}>
+        <div style={{ flex: 1, minHeight: 0, display: 'flex', overflow: 'auto', background: 'var(--editor-bg)' }}>
           <div
             style={{
               position: 'sticky',
               left: 0,
               flexShrink: 0,
               padding: '8px 0',
-              background: '#1e1e1e',
-              borderRight: '1px solid #333',
+              background: 'var(--editor-bg)',
+              borderRight: '1px solid var(--border-soft)',
               userSelect: 'none',
             }}
           >
@@ -212,7 +212,7 @@ export function CodePanel({ view }: { view: CodePanelView }) {
               fontSize: 13,
               lineHeight: `${LINE_HEIGHT}px`,
               whiteSpace: 'pre',
-              color: '#d4d4d4',
+              color: 'var(--editor-fg)',
               fontFamily: MONO,
             }}
           >

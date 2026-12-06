@@ -160,12 +160,12 @@ export default function Home() {
         padding: 16,
         height: '100vh',
         boxSizing: 'border-box',
-        background: '#f5f5f5',
+        background: 'var(--bg-page)',
       }}
     >
       {/* 左：站点标题 + 模型设置入口 + 域状态（FR-401） */}
       <div style={{ width: 280, flexShrink: 0, display: 'flex', flexDirection: 'column', gap: 12 }}>
-        <div style={{ background: '#fff', borderRadius: 8, border: '1px solid #f0f0f0', padding: '12px 16px' }}>
+        <div style={{ background: 'var(--bg-card)', borderRadius: 8, border: '1px solid var(--border-soft)', padding: '12px 16px' }}>
           <Title level={5} style={{ margin: 0 }}>
             瓮城 Barbican
           </Title>
@@ -176,7 +176,7 @@ export default function Home() {
             style={{
               marginTop: 10,
               paddingTop: 8,
-              borderTop: '1px solid #f0f0f0',
+              borderTop: '1px solid var(--border-soft)',
               display: 'flex',
               justifyContent: 'space-between',
               alignItems: 'center',
@@ -202,9 +202,9 @@ export default function Home() {
           minWidth: 0,
           display: 'flex',
           flexDirection: 'column',
-          background: '#1e1e1e',
+          background: 'var(--editor-bg)', // 中栏编辑器底：跟随配色方案（亮/暗）
           borderRadius: 8,
-          border: '1px solid #f0f0f0',
+          border: '1px solid var(--border-soft)',
           overflow: 'hidden',
         }}
       >
@@ -217,9 +217,9 @@ export default function Home() {
           flexShrink: 0,
           display: 'flex',
           flexDirection: 'column',
-          background: '#fff',
+          background: 'var(--bg-card)',
           borderRadius: 8,
-          border: '1px solid #f0f0f0',
+          border: '1px solid var(--border-soft)',
           overflow: 'hidden',
         }}
       >
@@ -241,8 +241,8 @@ export default function Home() {
                   maxWidth: it.role === 'user' ? '85%' : '100%',
                   padding: '10px 14px',
                   borderRadius: 10,
-                  background: it.role === 'user' ? '#1677ff' : '#fff',
-                  border: it.role === 'user' ? undefined : '1px solid #f0f0f0',
+                  background: it.role === 'user' ? '#1677ff' : 'var(--bg-card)', // 用户气泡蓝两方案保留
+                  border: it.role === 'user' ? undefined : '1px solid var(--border-soft)',
                   boxShadow: '0 1px 2px rgba(0,0,0,0.04)',
                   color: it.role === 'user' ? '#fff' : undefined,
                 }}
@@ -254,7 +254,7 @@ export default function Home() {
         </div>
         {/* 底：输入区（FR-101 Enter 提交）；TextArea maxLength 与服务端问题长度上限一致
             （pipeline.ts MAX_QUESTION_LENGTH——该模块含服务端依赖，客户端不可导入） */}
-        <div style={{ padding: 16, borderTop: '1px solid #f0f0f0', background: '#fafafa' }}>
+        <div style={{ padding: 16, borderTop: '1px solid var(--border-soft)', background: 'var(--bg-input-zone)' }}>
           <TextArea
             value={input}
             onChange={(e) => setInput(e.target.value)}

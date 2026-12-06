@@ -1,4 +1,39 @@
-/* 全局最小样式：仅重置浏览器默认 body margin（antd v5 为 CSS-in-JS，无需额外 CSS）。 */
+/* 全局样式：body margin 重置 + 主题配色变量（FR-101 扩展：亮/暗两套）。
+   antd v5 为 CSS-in-JS（组件配色由 ThemeProvider 的 ConfigProvider algorithm 驱动）；
+   以下变量只服务自定义内联样式（page.tsx / settings）。暗色由 <html data-theme="dark">
+   激活（layout 早期脚本在首绘前预置，防白闪）。 */
 body {
   margin: 0;
+}
+
+:root {
+  --bg-page: #f5f5f5; /* 页面底色 */
+  --bg-card: #ffffff; /* 卡片 / 系统气泡底 */
+  --bg-input-zone: #fafafa; /* 输入区底 */
+  --border-soft: #f0f0f0; /* 软边框（卡片 / 分隔线 / 气泡） */
+  --editor-bg: #ffffff; /* 编辑器面板底 */
+  --editor-header-bg: #f5f5f5; /* 编辑器头部栏底 */
+  --editor-fg: #24292e; /* 编辑器正文 / 文件名 / 按钮 */
+  --editor-success-fg: #389e0d; /* 成功徽标（浅底对比绿） */
+  --editor-error-fg: #ff4d4f; /* 拦截 / 失败文案 */
+  --editor-token-comment: #6a737d; /* 高亮：注释 */
+  --editor-token-string: #a31515; /* 高亮：字符串 */
+  --editor-token-keyword: #0000ff; /* 高亮：关键字 */
+  --editor-token-number: #098655; /* 高亮：数字 */
+}
+
+[data-theme='dark'] {
+  --bg-page: #141414;
+  --bg-card: #1f1f1f;
+  --bg-input-zone: #1a1a1a;
+  --border-soft: #303030;
+  --editor-bg: #1e1e1e;
+  --editor-header-bg: #252526;
+  --editor-fg: #d4d4d4;
+  --editor-success-fg: #4ec968;
+  --editor-error-fg: #ff7875;
+  --editor-token-comment: #6a9955;
+  --editor-token-string: #ce9178;
+  --editor-token-keyword: #569cd6;
+  --editor-token-number: #b5cea9;
 }
