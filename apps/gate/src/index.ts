@@ -56,15 +56,18 @@ const writeReject = (inboundDir: string, taskId: string, code: ErrorCode, reason
  *  与「写 .sig」拉开数百毫秒，500ms 会把正常的投递误判为签名失败（实测在高负载编译期偶发）。
  *  该等待只影响失败路径的判定速度——签名就位时立即返回，happy path 无额外延迟。 */
 const SIG_WAIT_MS = 2000;
+/** 签名就位的判据是「内容完整」，不是「文件存在」：斥候若被 GC/编译停顿打断在一次写调用中间，
+ *  existsSync 已为真而内容仍为空或截断，此时按存在即读取会把正常投递判成签名失败（实测偶发）。
+ *  空/半截签名一律视为「尚未就位」，继续等到 deadline；超时仍不完整则 fail-closed。 */
+const SIG_HEX_RE = /^[0-9a-f]{128}$/i;
 const waitSig = async (sigPath: string, timeoutMs: number): Promise<string | null> => {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
-    if (existsSync(sigPath)) {
-      try {
-        return readFileSync(sigPath, 'utf8').trim();
-      } catch {
-        /* 瞬时不可读，继续等待 */
-      }
+    try {
+      const text = readFileSync(sigPath, 'utf8').trim();
+      if (SIG_HEX_RE.test(text)) return text;
+    } catch {
+      /* 尚未创建或瞬时不可读，继续等待 */
     }
     if (Date.now() >= deadline) return null;
     await delay(50);
@@ -105,7 +108,7 @@ async function main(): Promise<void> {
   })();
 
   const verifySignature = (raw: Buffer, sigHex: string | null): boolean => {
-    if (sigHex === null || !/^[0-9a-f]{128}$/i.test(sigHex)) return false;
+    if (sigHex === null || !SIG_HEX_RE.test(sigHex)) return false;
     try {
       return verify(null, raw, publicKey, Buffer.from(sigHex, 'hex'));
     } catch {
