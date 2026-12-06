@@ -218,6 +218,8 @@ const FRIENDLY_MESSAGES: Record<string, string> = {
   UNSAFE_QUERY: '查询包含可能绕过脱敏的表达式，已拦截',
   QUERY_BUDGET_EXCEEDED: '单次分析的取数总量超限，已拦截',
   SANDBOX_ERROR: '代码未通过沙箱安全校验，已拦截',
+  PARAM_INVALID: '入参不符合函数契约，调用被拒绝（未执行）',
+  OUTPUT_CONTRACT_VIOLATION: '结果与函数契约不一致，已拒绝返回',
   UNKNOWN: '任务处理异常，已拦截',
 };
 

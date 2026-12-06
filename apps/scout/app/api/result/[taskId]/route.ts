@@ -18,7 +18,8 @@ export async function GET(_req: Request, ctx: { params: Promise<{ taskId: string
   if (!outcome) return Response.json({ found: false });
   recordOutcome(taskId, outcome); // 幂等回填：仅 pending 更新，重复轮询不会覆盖
   // 边界声明与结果同路返回：调用方拿到的不能只有数字，还要有「这些数字不能用来做什么」。
-  const caveats = getRecord(taskId)?.spec?.caveats ?? [];
+  // 已注册制品的 caveats 由域 3 随结果带回（注册表是它的源头）；一次性分析从本轮算法规格取。
+  const caveats = (outcome.ok && outcome.caveats?.length ? outcome.caveats : getRecord(taskId)?.spec?.caveats) ?? [];
   return Response.json({ found: true, outcome, caveats });
 }
 

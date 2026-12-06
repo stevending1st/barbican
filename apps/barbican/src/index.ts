@@ -13,12 +13,16 @@ import {
   ERROR_CODES,
   LIMITS,
   TASK_SUFFIX,
+  formatIssues,
   resultFileName,
   errorFileName,
   rejectFileName,
+  validateOutput,
+  validateParams,
   type CallEnvelope,
   type DbRow,
   type ErrorCode,
+  type FunctionManifest,
   type GateReject,
   type TaskFailure,
   type TaskOutcome,
@@ -149,6 +153,8 @@ async function main(): Promise<void> {
     let outcome: TaskOutcome;
     /** B3 审计上下文：仅调用路径有，执行结束后无论成败都落一条 invocations。 */
     let audit: { serviceId: string; serviceName: string; version: string; codeHash: string; digest: string } | null = null;
+    /** 调用路径的制品契约：入参校验与结果校验共用同一份 manifest。 */
+    let manifest: FunctionManifest | null = null;
     try {
       const raw = readFileSync(taskPath, 'utf8');
       let code = raw;
@@ -160,6 +166,7 @@ async function main(): Promise<void> {
         // 实现由注册表提供：调用方只指定名字与参数，既拿不到也无法替换代码。
         code = lookup.fn.code;
         params = envelope.params ?? {};
+        manifest = lookup.fn.manifest;
         audit = {
           serviceId: lookup.service.id,
           serviceName: lookup.fn.name,
@@ -167,11 +174,28 @@ async function main(): Promise<void> {
           codeHash: lookup.fn.codeHash,
           digest: paramsDigestOf(params),
         };
+        // FR-607 参数校验：发生在进沙箱之前。不合契约的调用不该消耗一次执行，
+        // 更不该让函数自己在代码里做类型兜底——那会把契约错误伪装成业务结果。
+        const paramCheck = validateParams(manifest.inputs, params);
+        if (!paramCheck.ok) {
+          throw new DeliveryError(ERROR_CODES.PARAM_INVALID, `入参不符合契约：${formatIssues(paramCheck.issues)}`);
+        }
       }
       const result = await runner.runTask(code, params);
       if (!result.ok) {
         outcome = { taskId, ok: false, code: result.code, message: sanitizeText(result.message), domain: 'barbican' };
       } else {
+        // FR-603 结果校验：列名与类型必须与 outputSchema 一致。
+        // 校验原始行（脱敏前）——假名化会把数字/id 变成字符串，之后的类型比对没有意义。
+        if (manifest) {
+          const outCheck = validateOutput(manifest.outputSchema, result.rows, manifest.outputShape);
+          if (!outCheck.ok) {
+            throw new DeliveryError(ERROR_CODES.OUTPUT_CONTRACT_VIOLATION, `结果不符合契约：${formatIssues(outCheck.issues)}`);
+          }
+          if (!outCheck.columnsVerified) {
+            log(`调用 ${taskId} 返回空结果，列名无法核对（跳过，非通过）`);
+          }
+        }
         // 出口链顺序：正则脱敏（FR-305）→ 不可逆假名化 + k-匿名（FR-307）→ 总量校验（FR-304）。
         // 假名化在脱敏后：先抹去手机号/身份证原文，避免敏感原值进入 HMAC 输入。
         // A1：columnOrigins 来自宿主侧 stmt.columns()，用于还原 alias 后的原始列名；
@@ -186,7 +210,16 @@ async function main(): Promise<void> {
           log(`不可逆处理：假名化 ${privacy.pseudonymizedColumns} 列，k-匿名抑制 ${privacy.suppressedRows} 行`);
         }
         enforceOutputLimits(privacy.rows);
-        outcome = { taskId, ok: true, rows: privacy.rows };
+        outcome = {
+          taskId,
+          ok: true,
+          rows: privacy.rows,
+          // 调用方可当场核对「跑的是哪份代码」，并拿到「这些数字不能用来做什么」。
+          // 契约文本来自已经过准入的注册表，仍过一遍脱敏：规格是人写的，不保证不含号码。
+          ...(manifest && audit
+            ? { codeHash: audit.codeHash, caveats: manifest.caveats.map(sanitizeText) }
+            : {}),
+        };
       }
     } catch (err) {
       // 单任务失败对主进程零影响（PRD 非功能需求）；兜住文件读写与出口限额异常。
