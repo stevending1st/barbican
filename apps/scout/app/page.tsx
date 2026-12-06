@@ -9,12 +9,21 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Alert, Button, Drawer, Empty, Input, Spin, Tag, Typography } from 'antd';
 import Link from 'next/link';
 import { loadLlmOverride } from '@/lib/llm-config';
-import { DOMAIN_LABELS, LIMITS, type ClarifyAnswer, type ClarifyQuestion, type IntentDraft, type TaskOutcome } from '@barbican/shared';
+import {
+  DOMAIN_LABELS,
+  LIMITS,
+  type ClarifyAnswer,
+  type ClarifyQuestion,
+  type FeasibilityVerdict,
+  type IntentDraft,
+  type TaskOutcome,
+} from '@barbican/shared';
 import type { PipelineResult } from '@/lib/pipeline'; // type-only：不进客户端 bundle
 import { StatusPanel, type TaskPhase } from './components/StatusPanel';
 import { CodePanel, type CodePanelView } from './components/CodePanel';
 import { ResultView } from './components/ResultView';
 import { ClarifyCard } from './components/ClarifyCard';
+import { VerdictCard } from './components/VerdictCard';
 
 const { TextArea } = Input;
 const { Title, Text } = Typography;
@@ -86,6 +95,10 @@ interface ChatItem {
   compliance?: { reason: string; rule: string };
   /** FR-603：随结果返回的边界声明。 */
   caveats?: string[];
+  /** FR-602：段 2 的可行性裁决（探针核实过才为 viable/partial）。 */
+  verdict?: FeasibilityVerdict;
+  /** 裁决为不可行：本轮不生成代码，只有裁决与理由。 */
+  infeasible?: { reason: string };
   /** 该轮对应的原始问题（澄清卡提交时要用，此时输入框已被清空）。 */
   question?: string;
 }
@@ -274,9 +287,18 @@ export default function Home() {
           setConversationTitle((prev) => prev ?? question);
         }
         setCodeView({ state: 'success', code: data.code, taskId: data.taskId });
-        patchItem(sysKey, { text: undefined }); // 撤下占位文案，等待轮询结果
+        // 裁决与代码同路进气泡：人先看「能不能做」，再看「算出来什么」。
+        patchItem(sysKey, { text: undefined, verdict: data.verdict }); // 撤下占位文案，等待轮询结果
         setPhase({ state: 'gate' });
         void pollLoop(data.taskId, sysKey);
+        return;
+      }
+      if (data.stage === 'feasibility') {
+        // 段 2 判定不可行：不生成代码（这是 PRD 的硬要求，不是优化）。
+        // 中间栏保持空态——没有代码可看，也不该让人以为「生成失败了」。
+        setCodeView({ state: 'empty' });
+        patchItem(sysKey, { text: undefined, verdict: data.verdict, infeasible: { reason: data.reason } });
+        setPhase({ state: 'blocked', domain: 'scout' });
         return;
       }
       if (data.stage === 'clarify') {
@@ -398,7 +420,29 @@ export default function Home() {
         />
       );
     }
-    if (it.outcome) return <ResultView outcome={it.outcome} caveats={it.caveats} />;
+    if (it.infeasible) {
+      // 不可行不是错误：数据就够了结论，继续生成只是浪费一次执行。
+      return (
+        <div>
+          <Alert
+            type="warning"
+            showIcon
+            message="先不做这件事：数据支撑不起该结论"
+            description={`${it.infeasible.reason}（未生成代码——判定在生成之前，这正是把方案矩阵上收为裁决的意义）`}
+            style={{ marginBottom: 8 }}
+          />
+          {it.verdict ? <VerdictCard verdict={it.verdict} /> : null}
+        </div>
+      );
+    }
+    if (it.outcome) {
+      return (
+        <div>
+          {it.verdict ? <VerdictCard verdict={it.verdict} /> : null}
+          <ResultView outcome={it.outcome} caveats={it.caveats} />
+        </div>
+      );
+    }
     if (it.reviewFailed) {
       // 代码展示已移至中间栏，气泡只保留拦截文案（FR-404）
       return (

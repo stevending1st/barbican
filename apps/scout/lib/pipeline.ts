@@ -14,10 +14,12 @@ import {
   assessIntent,
   describeIntent,
   renderSpecForPrompt,
+  renderVerdictForPrompt,
   toIntentSpec,
   type AlgorithmSpec,
   type ClarifyAnswer,
   type ClarifyQuestion,
+  type FeasibilityVerdict,
   type IntentDraft,
   type IntentSpec,
 } from '@barbican/shared';
@@ -28,12 +30,22 @@ import { reviewCode } from './ast-review';
 import { signAndDeliver } from './sign-deliver';
 import { extractIntent } from './intent';
 import { generateSpec } from './spec';
+import { runFeasibility } from './feasibility';
 
-export type PipelineStage = 'request' | 'intent' | 'clarify' | 'compliance' | 'spec' | 'llm' | 'ast' | 'sign';
+export type PipelineStage =
+  | 'request'
+  | 'intent'
+  | 'clarify'
+  | 'compliance'
+  | 'feasibility'
+  | 'spec'
+  | 'llm'
+  | 'ast'
+  | 'sign';
 
-/** 普通失败可用的阶段。把 clarify/compliance 排除在外，联合类型才能被正确收窄——
- *  否则「未澄清」和「生成失败」在类型上长得一样，前端就得靠猜。 */
-export type FailureStage = Exclude<PipelineStage, 'clarify' | 'compliance'>;
+/** 普通失败可用的阶段。把 clarify/compliance/feasibility 排除在外，联合类型才能被正确收窄——
+ *  否则「未澄清」「不可行」和「生成失败」在类型上长得一样，前端就得靠猜。 */
+export type FailureStage = Exclude<PipelineStage, 'clarify' | 'compliance' | 'feasibility'>;
 
 /** 澄清请求：界面据此渲染反问卡；draft 原样带回，让人看见「系统目前理解成了什么」。 */
 export interface ClarifyRequest {
@@ -43,12 +55,15 @@ export interface ClarifyRequest {
 
 export type PipelineResult =
   /** intent/spec 为可选：/api/run 送的是用户手改的代码，没有经过段1、段3。
-   *  不硬塞一份「事后编的规格」——那会让规格失去「执行前已确认」的意义。 */
-  | { ok: true; taskId: string; code: string; intent?: IntentSpec; spec?: AlgorithmSpec }
+   *  不硬塞一份「事后编的规格」——那会让规格失去「执行前已确认」的意义。
+   *  verdict 同理可缺：段 2 需要在能取得数据证据时才成立。 */
+  | { ok: true; taskId: string; code: string; intent?: IntentSpec; spec?: AlgorithmSpec; verdict?: FeasibilityVerdict }
   /** 需求未澄清：不是错误，是流程的必经一段。前端要以问答卡呈现，而不是错误提示。 */
   | { ok: false; stage: 'clarify'; reason: string; clarify: ClarifyRequest }
   /** 命中 §1.4 能力边界：继续提问解决不了，必须改用途或放弃。 */
   | { ok: false; stage: 'compliance'; reason: string; rule: string }
+  /** 可行性裁决为不可行：**不生成代码**。带裁决本体回去，界面要能说清「哪一条算不出来、缺什么」。 */
+  | { ok: false; stage: 'feasibility'; reason: string; verdict: FeasibilityVerdict }
   | { ok: false; stage: FailureStage; reason: string; code?: string };
 
 const MAX_QUESTION_LENGTH = 2000;
@@ -114,8 +129,35 @@ export async function runPipeline(
   const intent = toIntentSpec(draft, `intent-${randomUUID()}`);
   log(`意图已澄清 · ${describeIntent(intent)}`);
 
+  // ---- 段 2：可行性裁决 ----
+  // 位置在段 3 之前：不可行的需求不该先花一次规格生成与一次代码生成才被发现。
+  // 裁决规则在平台侧（shared/feasibility.ts），证据由域 3 的探针取——方案集是声明，
+  // 不再是生成代码里那段没人审得了的 PLANS 数组。
+  const feasibility = await runFeasibility(question, intent, override);
+  const verdict = feasibility.verdict;
+  if (verdict.decision === 'unknown') {
+    // 探针没跑成不等于可行：照实说「没做」，并把原因带进结果页。
+    log(`可行性裁决未完成，继续生成但需标注：${verdict.probedNote ?? '未执行'}`);
+  } else {
+    log(`可行性裁决：${verdict.decision} · 数据支撑 ${verdict.scores.dataSupport} · 覆盖 ${verdict.coverageRatio}`);
+  }
+  if (verdict.decision === 'infeasible') {
+    // 多个方案常给出同一条阻断理由（都是「目录里没有这类资源」），去重后再拼，
+    // 否则一句同样的原因会念三遍，读起来像系统故障而不是结论。
+    const why = [
+      ...new Set([
+        ...verdict.blockers.filter((b) => b.kind !== 'legal').map((b) => b.detail),
+        ...verdict.missing.slice(0, 3),
+      ]),
+    ].filter(Boolean);
+    const reason = why.length ? `已判定不可行：${why.slice(0, 2).join('；')}` : '已判定不可行：现有数据不足以支撑该结论';
+    log(`${reason}（不生成代码）`);
+    return { ok: false, stage: 'feasibility', reason, verdict };
+  }
+
   // ---- 段 3：算法规格 ----
-  const specResult = await generateSpec(question, intent, `spec-${randomUUID()}`, override);
+  const verdictBlock = renderVerdictForPrompt(verdict);
+  const specResult = await generateSpec(question, intent, `spec-${randomUUID()}`, override, verdictBlock);
   if (!specResult.ok || !specResult.spec) {
     log(`算法规格生成失败：${specResult.reason ?? '未知原因'}`);
     return { ok: false, stage: 'spec', reason: `算法规格生成失败：${specResult.reason ?? '未知原因'}` };
@@ -156,7 +198,7 @@ export async function runPipeline(
         const { taskId } = signAndDeliver(code);
         log(`生成代码已通过审查，签名投递（taskId: ${taskId}）：`);
         console.log(code); // PRD 6.2 场景 1：外网终端打印生成代码
-        return { ok: true, taskId, code, intent, spec };
+        return { ok: true, taskId, code, intent, spec, verdict };
       } catch (err) {
         const reason = err instanceof Error ? err.message : String(err);
         log(`签名与投递失败：${reason}`);

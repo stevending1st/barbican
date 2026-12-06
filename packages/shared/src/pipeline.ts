@@ -92,6 +92,46 @@ export interface Blocker {
   resourceName?: string;
 }
 
+/** 单个分析方案（PlanSet 的一项）。「这个方案能不能算出来」由字段证据组判定：
+ *  组内任一字段命中即可，组间必须齐备——缺一组就说明该结论产不出来。
+ *  这份声明是**数据**不是代码：以前它写在生成的 SQL 里，审阅者读不到、复现不了。 */
+export interface PlanSpec {
+  /** 方案名，如「区域进出口规模对比」。 */
+  plan: string;
+  /** 必需的字段证据组（组内 OR，组间 AND）。 */
+  need: string[][];
+  /** 这个方案能算出什么。 */
+  out: string;
+  /** 是否依赖时间趋势：需要高频更新数据支撑，年度/不定期数据不成立。 */
+  trend?: boolean;
+}
+
+/** 一份方案集：领域关键词 + 方案清单。关键词只用于 resource_name 匹配
+ *  （description 是长文本，偶发行业词会误命中，实测有养老机构因描述含「进出口」被拉进来）。 */
+export interface PlanSet {
+  keywords: string[];
+  plans: PlanSpec[];
+}
+
+/** 逐方案评估结果。比「总判定」更有用的部分在这里：哪个方案能落地、最佳地区、缺哪组字段。 */
+export interface PlanAssessment {
+  plan: string;
+  out: string;
+  /** 可落地地区数 / 有资源地区数。 */
+  landableRegions: number;
+  regions: number;
+  /** landableRegions / regions，分母为 0 时取 0。 */
+  ratio: number;
+  bestRegion: string | null;
+  /** 字段命中最多的资源——「要先去取的那份数据」。 */
+  coreResource: string | null;
+  openType: string | null;
+  updateFrequency: string | null;
+  /** 缺口：缺哪组字段（取该组首个代表词）、趋势类方案缺高频更新数据。 */
+  missing: string[];
+  blockers: Blocker[];
+}
+
 /** 段 2 产物：这个需求「能不能做、值不值得做」。decision 为 infeasible 时不得进入段 3。 */
 export interface FeasibilityVerdict {
   intentId: string;
@@ -102,7 +142,15 @@ export interface FeasibilityVerdict {
   missing: string[];
   blockers: Blocker[];
   scores: ValueScores;
-  decision: 'viable' | 'partial' | 'infeasible';
+  /** `unknown` = 探针没跑成（服务不可用/超时），此时**不得**当成通过。
+   *  与「空结果 columnsVerified=false」同一原则：不把「不知道」说成「可以」。 */
+  decision: 'viable' | 'partial' | 'infeasible' | 'unknown';
+  /** 逐方案评估（v2.0 新增）。 */
+  plans?: PlanAssessment[];
+  /** 裁决是否真的执行过。 */
+  probed?: boolean;
+  /** 未执行/部分执行的原因（如探针超时），供界面照实展示。 */
+  probedNote?: string;
 }
 
 // ───────────────────────────── 段 3：算法规格 ─────────────────────────────
