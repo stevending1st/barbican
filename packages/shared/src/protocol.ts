@@ -55,6 +55,10 @@ export const ERROR_CODES = {
   FUNCTION_NOT_LIVE: 'FUNCTION_NOT_LIVE',
   /** 调用信封不可解析或字段不合法 */
   CALL_PAYLOAD_INVALID: 'CALL_PAYLOAD_INVALID',
+  /** 入参不符合制品契约（缺必填/类型不符/未声明参数）：在执行之前拦下，不消耗一次沙箱执行 */
+  PARAM_INVALID: 'PARAM_INVALID',
+  /** 结果不符合制品契约（列多余/列缺失/类型不符）：规格与代码分叉，结果不可归责 */
+  OUTPUT_CONTRACT_VIOLATION: 'OUTPUT_CONTRACT_VIOLATION',
   SANDBOX_ERROR: 'SANDBOX_ERROR',
   UNKNOWN: 'UNKNOWN',
 } as const;
@@ -85,6 +89,12 @@ export interface TaskSuccess {
   taskId: TaskId;
   ok: true;
   rows: Record<string, unknown>[];
+  /** 函数调用路径：本次执行的制品哈希。调用方据此核对「跑的是不是注册过的那份代码」——
+   *  没有它，codeHash 只存在于审计库里，对外部调用方而言等于不存在。 */
+  codeHash?: string;
+  /** 边界声明（FR-603）：已注册制品由注册表提供，一次性分析由算法规格提供。
+   *  必须随结果返回，不能只在文档里写一次。 */
+  caveats?: string[];
 }
 
 /** 失败结果（FR-306：写入 tmp/results/{taskId}.error），message 已脱敏（FR-305）。 */
