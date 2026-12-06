@@ -117,6 +117,13 @@ export function VerdictCard({ verdict }: { verdict: FeasibilityVerdict }) {
         ) : null}
       </div>
 
+      {verdict.usageBasis === 'default' ? (
+        <div style={{ marginTop: 8, fontSize: 12, color: 'var(--color-warning-text, #ad6800)' }}>
+          合规风险按<strong>默认最严口径（对外出证）</strong>计算——分数高是默认假定的结果，不代表数据本身有问题。
+          本次用途未经你指定，因此这份结论不得直接用于对外出证；若实际仅作内部参考，明确用途后重评。
+        </div>
+      ) : null}
+
       {verdict.declarationNotes && verdict.declarationNotes.length > 0 ? (
         <div style={{ marginTop: 8, fontSize: 12, color: 'var(--color-warning-text, #ad6800)' }}>
           <div style={{ marginBottom: 2 }}>方案集已按规则调整（评估口径随之变化）：</div>

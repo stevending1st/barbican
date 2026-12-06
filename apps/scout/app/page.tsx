@@ -430,12 +430,27 @@ export default function Home() {
     }
     if (it.compliance) {
       return (
-        <Alert
-          type="warning"
-          showIcon
-          message={`不做这件事：${it.compliance.rule}`}
-          description={it.compliance.reason}
-        />
+        <div>
+          <Alert
+            type="warning"
+            showIcon
+            message={`不做这件事：${it.compliance.rule}`}
+            description={it.compliance.reason}
+            style={{ marginBottom: 8 }}
+          />
+          {/* 用途默认取最严口径（对外出证），个人对象会撞上 §1.4 硬拒。
+              必须留一条明确的放宽路径，否则「默认严」等于「个人对象永久不做」。
+              但放宽只能由人点：这次点击会作为 usage 来源进记录，系统不自己改。 */}
+          <Button
+            size="small"
+            disabled={busy}
+            onClick={() =>
+              void answerClarify(it.key, it.question ?? '', [{ field: 'usage', values: ['internal-decision'] }])
+            }
+          >
+            实际仅内部参考，按内部决策重评
+          </Button>
+        </div>
       );
     }
     if (it.infeasible) {

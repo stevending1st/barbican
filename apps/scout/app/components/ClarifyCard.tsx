@@ -4,12 +4,15 @@
  *
  *  三条设计取舍：
  *  1. 每个问题都带 why。不给理由的反问会被随手点掉，等于没有确认。
- *  2. 用途（usage）永远在这一轮里出现——它不由模型推断，只能由人点。
- *  3. 顶部回显「系统目前理解成什么」。用户看不见这句话，就没法发现理解偏差。
+ *  2. **只问只有用户知道的事**：对象粒度、要回答什么。结论形态是技术判断（系统推定），
+ *     用途取最严默认口径——把这两项也做成选择题，等于让用户替系统做需求分析。
+ *  3. 顶部回显「系统目前理解成什么」，含兜底值的来源。用户看不见这句话，
+ *     就没法发现理解偏差；兜底值不标来源，就会被误认成「系统认定你要出证」。
  */
 import { useState } from 'react';
-import { Button, Checkbox, Input, Radio, Tag, Typography } from 'antd';
+import { Button, Checkbox, Input, Radio, Typography } from 'antd';
 import {
+  DEFAULT_USAGE,
   OUTPUT_FORM_LABELS,
   SUBJECT_KIND_LABELS,
   USAGE_SCOPE_LABELS,
@@ -34,9 +37,13 @@ function summarizeDraft(draft: IntentDraft): string {
   const parts: string[] = [];
   if (draft.subjectKind) parts.push(`对象 ${SUBJECT_KIND_LABELS[draft.subjectKind].label}`);
   if (draft.identityFactors.length) parts.push(`标识 ${draft.identityFactors.join('/')}`);
-  if (draft.outputForm) parts.push(`结论 ${OUTPUT_FORM_LABELS[draft.outputForm].label}`);
+  if (draft.outputForm) parts.push(`结论 ${OUTPUT_FORM_LABELS[draft.outputForm].label}（系统推定）`);
   if (draft.objective) parts.push(`目标「${draft.objective}」`);
-  return parts.length ? parts.join(' ｜ ') : '（尚未形成任何理解）';
+  if (parts.length === 0) return '（尚未形成任何理解）';
+  // 用途恒定显示，且标明它是默认值——这一项不上问答，但必须在人眼前，
+  // 否则默认值就成了看不见的黑箱，风险全落在一个没人读过的字段上。
+  parts.push(`用途 ${USAGE_SCOPE_LABELS[DEFAULT_USAGE].label}（默认最严口径，非本人指定）`);
+  return parts.join(' ｜ ');
 }
 
 export function ClarifyCard({ draft, questions, initial, disabled, onSubmit }: ClarifyCardProps): React.ReactElement {
@@ -72,11 +79,6 @@ export function ClarifyCard({ draft, questions, initial, disabled, onSubmit }: C
     <div>
       <div style={{ marginBottom: 8 }}>
         <Text strong>需要先确认几件事</Text>
-        {draft.proposedUsage && (
-          <Tag color="processing" style={{ marginLeft: 8 }}>
-            系统猜测用途：{USAGE_SCOPE_LABELS[draft.proposedUsage].label}（待你确认）
-          </Tag>
-        )}
       </div>
       <div
         style={{
@@ -147,6 +149,10 @@ export function ClarifyCard({ draft, questions, initial, disabled, onSubmit }: C
           答完全部问题后即可继续
         </Text>
       )}
+      <div style={{ fontSize: 12, color: 'var(--text-secondary, #8c8c8c)', marginTop: 10 }}>
+        结论形态由系统按目标推定，用途按最严口径「{USAGE_SCOPE_LABELS[DEFAULT_USAGE].label}」评估——两项都不占用你的选择题。
+        默认口径会写进本轮记录，事后可查；需要改时再改，改动本身留痕。
+      </div>
     </div>
   );
 }

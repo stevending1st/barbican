@@ -179,9 +179,39 @@ export function checkIntentCompliance(draft: Pick<IntentDraft, 'subjectKind' | '
 const needsIdentityFactors = (kind: SubjectKind | null): boolean =>
   kind === 'person' || kind === 'organization';
 
-/** 判定草稿是否已澄清，并把缺的变成问题。 */
+/** 用途的默认口径：**对外出证**，即最严的那一档。
+ *
+ *  为什么默认取最严而不是「内部决策」：用途决定合规边界与责任归属，若默认取宽松档，
+ *  等于系统替人把风险调低了——一个人拿着结论去对外出证时，记录上写着「内部决策」，
+ *  合规评估就此失真，且无法追溯。默认取严，需要放宽的人必须明确改，改动作本身留痕。
+ *
+ *  代价要认：默认出证 + 个人对象 = 直接硬拒（§1.4）。这是刻意的——个人核查出证平台不做，
+ *  不能因为「没人说明用途」就默认放行。 */
+export const DEFAULT_USAGE: UsageScope = 'external-attestation';
+
+/** 结论形态：模型没给时由系统推定。形态是技术判断（数据怎么组装），不是用户意图，
+ *  不该反过来问用户「你要排名还是判定」。推错代价低——结果页一眼能看出是名单还是排名，
+ *  而每轮多问一道选择题的代价是所有人每轮都要多付一次。 */
+export function inferOutputForm(draft: Pick<IntentDraft, 'objective' | 'subjectKind'>): OutputForm {
+  const obj = draft.objective ?? '';
+  // 判定类：问「是否/有没有/能不能」要的是结论，不是排序。
+  if (/是否|有无|有没有|能否|是不是|合规吗|达标|违法/.test(obj)) return 'verdict';
+  // 分类类：问「属于哪类/分级/归类」。
+  if (/哪一类|归为|分级|分类|等级/.test(obj)) return 'classification';
+  // 明细类：问「哪些/名单/清单」要的是逐条记录，而非聚合排名。
+  if (/哪些|名单|清单|列表|明细/.test(obj)) return 'record-set';
+  // 默认：这类需求（哪个地方/多少/对比）绝大多数要的是排序结论。
+  return 'ranking';
+}
+
+/** 判定草稿是否已澄清，并把缺的变成问题。
+ *  只问「只有用户知道」的两件事：对象粒度、要回答什么。形态由系统推定，用途取最严默认——
+ *  把这两项也做成问题，等于让用户替系统做需求分析，问出来的答案反而更差。 */
 export function assessIntent(draft: IntentDraft): IntentAssessment {
-  const rejection = checkIntentCompliance(draft);
+  // 合规判定用生效用途（含默认值）：默认出证时，个人对象在提问之前就该被拒——
+  // 若等到人「确认用途」才判，系统会先陪他走完一轮问答再拒绝，多此一举且误导。
+  const effectiveUsage = draft.usage ?? DEFAULT_USAGE;
+  const rejection = checkIntentCompliance({ subjectKind: draft.subjectKind, usage: effectiveUsage });
   if (rejection) return { complete: false, questions: [], rejection };
 
   const questions: ClarifyQuestion[] = [];
@@ -222,24 +252,8 @@ export function assessIntent(draft: IntentDraft): IntentAssessment {
     });
   }
 
-  if (!draft.outputForm) {
-    questions.push({
-      field: 'outputForm',
-      ask: '你要的结论是什么形态？',
-      why: '结论形态决定数据怎么组装：排序要聚合，判定要规则，明细要主键。选错会得到一堆无法使用的数字。',
-      options: OUTPUT_FORMS.map((f) => ({ value: f, label: OUTPUT_FORM_LABELS[f].label, hint: OUTPUT_FORM_LABELS[f].hint })),
-    });
-  }
-
-  // 用途永远要问，即使模型已经猜了。猜中的那个只作为高亮项出现。
-  if (!draft.usage) {
-    questions.push({
-      field: 'usage',
-      ask: '这份结论的用途是什么？',
-      why: '用途决定合规边界与责任归属，必须由你确认——系统不替你决定，也不能由模型推断。',
-      options: USAGE_SCOPES.map((u) => ({ value: u, label: USAGE_SCOPE_LABELS[u].label, hint: USAGE_SCOPE_LABELS[u].hint })),
-    });
-  }
+  // outputForm 与 usage 不再提问：前者是技术判断（由 inferOutputForm 推定并标注来源），
+  // 后者取最严默认值（DEFAULT_USAGE）并在结果页复述口径。两者都可事后在记录里查到来源。
 
   return { complete: questions.length === 0, questions, rejection };
 }
@@ -284,10 +298,12 @@ export function applyClarifyAnswers(
   return { ok: true, draft: next };
 }
 
-/** 草稿 → 正式意图规格。调用前必须先过 assessIntent().complete，本函数不做兜底填充：
- *  该有的字段没有就是调用方的错，静默补默认值会制造「已澄清」的假象。 */
+/** 草稿 → 正式意图规格。
+ *  硬性字段（对象粒度、目标）缺了就是调用方的错，抛错而不是静默补——那会制造「已澄清」的假象。
+ *  形态与用途则允许兜底，但**必须留下来源标记**：用途兜底取最严口径，形态兜底按目标推定，
+ *  两者都可能在事后被追问「谁定的」，答不上来就等于默认值黑箱。 */
 export function toIntentSpec(draft: IntentDraft, id: string): IntentSpec {
-  if (!draft.subjectKind || !draft.objective || !draft.outputForm || !draft.usage) {
+  if (!draft.subjectKind || !draft.objective) {
     throw new Error('意图未澄清，不得转为 IntentSpec');
   }
   return {
@@ -295,8 +311,10 @@ export function toIntentSpec(draft: IntentDraft, id: string): IntentSpec {
     raw: draft.raw,
     subject: { kind: draft.subjectKind, identityFactors: draft.identityFactors },
     objective: draft.objective,
-    outputForm: draft.outputForm,
-    usage: draft.usage,
+    outputForm: draft.outputForm ?? inferOutputForm(draft),
+    outputFormSource: draft.outputForm ? 'model' : 'inferred',
+    usage: draft.usage ?? DEFAULT_USAGE,
+    usageSource: draft.usage ? 'human' : 'default',
     constraints: draft.constraints,
   };
 }
@@ -307,8 +325,11 @@ export function describeIntent(intent: IntentSpec): string {
   const subject = SUBJECT_KIND_LABELS[intent.subject.kind].label;
   const form = OUTPUT_FORM_LABELS[intent.outputForm].label;
   const usage = USAGE_SCOPE_LABELS[intent.usage].label;
+  // 兜底值必须自报来源：默认取的是最严口径（对外出证），不说明会让人误以为系统认定他要出证。
+  const usageNote = intent.usageSource === 'default' ? '（默认最严口径，非本人指定）' : '';
+  const formNote = intent.outputFormSource === 'inferred' ? '（系统推定）' : '';
   const factors = intent.subject.identityFactors.length ? `（标识：${intent.subject.identityFactors.join(' / ')}）` : '';
-  return `对象：${subject}${factors} ｜ 结论：${form} ｜ 用途：${usage} ｜ 目标：${intent.objective}`;
+  return `对象：${subject}${factors} ｜ 结论：${form}${formNote} ｜ 用途：${usage}${usageNote} ｜ 目标：${intent.objective}`;
 }
 
 // ───────────────────────────── 段 3：算法规格校验 ─────────────────────────────

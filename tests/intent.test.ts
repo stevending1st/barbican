@@ -28,16 +28,44 @@ const draft = (patch: Partial<IntentDraft> = {}): IntentDraft => ({ ...emptyDraf
 
 // ───────────────────────── 段 1：澄清闸 ─────────────────────────
 
-// 空草稿：必须四项待澄清（身份因子不触发——对象都还不知道）。
+// 空草稿：只问两项——对象与目标。形态由系统按目标推定，用途取最严默认口径，
+// 两者都不做成选择题：那是让用户替系统做需求分析，问出来的答案反而更差。
 const emptyAssessment = assessIntent(draft());
 const emptyFields = emptyAssessment.questions.map((q) => q.field);
 check('空草稿判定为未澄清', !emptyAssessment.complete);
 check(
-  '空草稿问对象/目标/形态/用途四项',
-  ['subjectKind', 'objective', 'outputForm', 'usage'].every((f) => emptyFields.includes(f)) && emptyFields.length === 4,
+  '空草稿只问对象与目标',
+  emptyFields.length === 2 && emptyFields.includes('subjectKind') && emptyFields.includes('objective'),
   emptyFields.join(','),
 );
+check('形态与用途不占用提问', !emptyFields.includes('outputForm') && !emptyFields.includes('usage'), emptyFields.join(','));
 check('每个问题都给了「为什么要问」', emptyAssessment.questions.every((q) => q.why.trim().length > 10));
+
+// 默认用途取最严口径。这条有代价也要认：未指定用途 + 个人对象 = 直接拒，
+// 系统不能因为「没人说明用途」就默认放行个人核查。
+const personNoUsage = assessIntent(draft({ subjectKind: 'person', objective: '查某人有无涉诉', outputForm: 'verdict' }));
+check('未指定用途 + 个人对象 → 直接拒（不陪问答）', personNoUsage.rejection !== null);
+check('该拒绝仍不提问', personNoUsage.questions.length === 0);
+
+// 兜底值：形态按目标推定、用途取最严口径，但**必须自报来源**——
+// 不留来源就分不清「他选了出证」还是「没人选，系统按出证算的」，两者责任完全不同。
+const specFallback = toIntentSpec(draft({ subjectKind: 'region', objective: '哪个地方生意好做' }), 'intent-fb');
+check(
+  '用途兜底为对外出证并标记来源',
+  specFallback.usage === 'external-attestation' && specFallback.usageSource === 'default',
+  `${specFallback.usage}/${specFallback.usageSource}`,
+);
+check(
+  '形态兜底按目标推定并标记来源',
+  specFallback.outputForm === 'ranking' && specFallback.outputFormSource === 'inferred',
+  `${specFallback.outputForm}/${specFallback.outputFormSource}`,
+);
+check('推定 名单类目标 → record-set', toIntentSpec(draft({ subjectKind: 'region', objective: '哪些企业经营异常' }), 'i1').outputForm === 'record-set');
+check('推定 判定类目标 → verdict', toIntentSpec(draft({ subjectKind: 'region', objective: '该地区是否达标' }), 'i2').outputForm === 'verdict');
+check('推定 分级类目标 → classification', toIntentSpec(draft({ subjectKind: 'organization', objective: '按风险分级归类' }), 'i3').outputForm === 'classification');
+// 模型给了形态就用模型的，且来源标为 model（不能把模型判断说成系统推定）。
+const specFromModel = toIntentSpec(draft({ subjectKind: 'region', objective: '哪个地方好', outputForm: 'score' }), 'i4');
+check('模型给出形态时不覆盖、来源标 model', specFromModel.outputForm === 'score' && specFromModel.outputFormSource === 'model');
 
 // 模型给的 usage 绝不能生效——这是 FR-601 的硬要求。
 const fromModel = normalizeIntentDraft({ subject: { kind: 'person' }, outputForm: 'verdict', usage: 'external-attestation' }, '查某人有无犯罪记录');
@@ -110,8 +138,7 @@ void (async () => {
   const cityExtract = await extractIntent('统计各城市用户数量分布');
   check('mock 抽取识别地区对象', cityExtract.ok && cityExtract.draft.subjectKind === 'region');
   check('mock 抽取识别排序形态', cityExtract.draft.outputForm === 'ranking');
-  check('mock 抽取不填用途', cityExtract.draft.usage === null);
-  check('mock 抽取后仍需确认用途', !assessIntent(cityExtract.draft).complete);
+  check('mock 抽取不填用途（用途只走默认最严口径）', cityExtract.draft.usage === null);
 
   const vague = await extractIntent('帮我把这个东西处理一下');
   check('含糊问题不猜对象', vague.draft.subjectKind === null);
