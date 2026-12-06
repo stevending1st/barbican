@@ -154,7 +154,7 @@ const NO_DATA_PLAN_SET: PlanSet = {
 /** 演示用关键词 → 方案集。真实模型路径不经过这里（见 declarePlanSet）。 */
 const MOCK_PLAN_SETS: { keywords: RegExp; planSet: PlanSet }[] = [
   { keywords: /稀土|区块链|光刻机|虚拟货币/, planSet: NO_DATA_PLAN_SET },
-  { keywords: /进出口|外贸|海关|口岸|报关|跨境|通关|贸易/, planSet: EXPORT_PLAN_SET },
+  { keywords: /进出口|进口|出口|外贸|海关|口岸|报关|跨境|通关|贸易/, planSet: EXPORT_PLAN_SET },
 ];
 
 /** 声明方案集。mock 走目录夹具（只覆盖演示问题），真实模型走受限 JSON 生成。 */

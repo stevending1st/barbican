@@ -31,8 +31,9 @@ export const PROBE_MAX_PLANS = 6;
 export const PROBE_MAX_GROUPS = 4;
 export const PROBE_MAX_KEYWORDS = 10;
 
-/** 平台自有探针函数的身份。域 1 按此名调用（不带版本=用最新上线版）。 */
-export const PROBE_SERVICE = { name: 'feasibility-probe', version: '1.0.0' } as const;
+/** 平台自有探针函数的身份。域 1 按此名调用（不带版本=用最新上线版）。
+ *  1.1.0：改为逐地区返回（原先每方案只回最佳地区，导致「可落地 x/y」的分母恒为 1）。 */
+export const PROBE_SERVICE = { name: 'feasibility-probe', version: '1.1.0' } as const;
 
 /** 探针返回的一行：一个方案 × 一个地区（或「无资源」占位行）。
  *  列名刻意用 snake_case 且全部落在出口的公开目录元数据白名单内（region / resource_name /
@@ -292,16 +293,21 @@ export const PROBE_CODE = [
   "      kwWhere + ') AND (' + like(allKeys) + ') ORDER BY (' + score + ') DESC, data_volume DESC LIMIT 1',",
   '    [best.region].concat(kwArgs, args(allKeys), args(allKeys)),',
   '  ))[0];',
-  '  out.push({',
-  '    plan: p.plan,',
-  '    region: best.region,',
-  '    resources: Number(best.resources),',
-  '    hits: need.map((g, i) => Number(best[\'g\' + i])),',
-  '    resource_name: core ? core.resource_name : null,',
-  '    provider: core ? core.provider : null,',
-  '    open_type: core ? core.open_type_desc : null,',
-  '    update_frequency: core ? core.update_frequency : null,',
-  '  });',
+  '  // 逐地区返回：可落地比例的分母必须是「有资源的地区数」，不是「最佳地区那 1 个」。',
+  '  // 核心资源只挂在最佳地区那行——每个地区都去查一次核心资源会把查询数推过任务预算。',
+  '  for (const r of rows) {',
+  '    const isBest = r.region === best.region;',
+  '    out.push({',
+  '      plan: p.plan,',
+  '      region: r.region,',
+  '      resources: Number(r.resources),',
+  '      hits: need.map((g, i) => Number(r[\'g\' + i])),',
+  '      resource_name: isBest && core ? core.resource_name : null,',
+  '      provider: isBest && core ? core.provider : null,',
+  '      open_type: isBest && core ? core.open_type_desc : null,',
+  '      update_frequency: isBest && core ? core.update_frequency : null,',
+  '    });',
+  '  }',
   '}',
   'export default out;',
 ].join('\n');

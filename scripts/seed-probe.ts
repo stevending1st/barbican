@@ -40,7 +40,8 @@ const manifest: FunctionManifest = {
   ],
   outputShape: 'array',
   // 6 个方案 × （聚合 1 次 + 核心资源 1 次）= 12 次查询，落在 A3 的 32 次任务预算内。
-  limits: { maxMemoryBytes: 8 * 1024 * 1024, maxExecMs: 3000, maxResultRows: 20 },
+  // 结果行是「方案 × 地区」，地区数受目录规模限制（政务目录当前 11 个地区），上限给到 120。
+  limits: { maxMemoryBytes: 8 * 1024 * 1024, maxExecMs: 3000, maxResultRows: 120 },
   caveats: ['探针只统计目录元数据中的字段命中情况，不代表数据质量、颗粒度或可用性'],
 };
 
