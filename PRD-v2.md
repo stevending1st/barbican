@@ -105,8 +105,8 @@ v2.0 明确产品形态为**函数工厂**：
 | AI 无法直接触达数据 | LLM 仅接收 Schema 与低基数列值域画像，不接收数据行 | 已实现 |
 | 恶意代码无法逃逸 | QuickJS-WASM 最小能力沙箱：默认禁 fs/fetch、env 仅透传能力桥接、限内存/栈，仅注入 `db` 能力 | 已实现 |
 | 出口数据可控 | 敏感字段正则脱敏 + 假名化 + k-匿名 + 结果集体积硬上限 | 已实现 |
-| 全链路可审计 | Ed25519 签名 + 三域独立日志 + 制品 codeHash | 部分（调用审计待建） |
-| 能力可沉淀、可复用 | 五段 IR + 准入十闸 + 函数注册表 + 服务实例 | 部分（端点与参数化待建） |
+| 全链路可审计 | Ed25519 签名 + 三域独立日志 + 制品 codeHash | 已实现 |
+| 能力可沉淀、可复用 | 五段 IR + 准入十闸 + 函数注册表 + 服务实例 | 已实现（选方案发布 → 注册 → /api/fn 反复调用端到端连通） |
 
 ### 2.2 验证方式
 
@@ -175,7 +175,7 @@ v1.0 用"黑客松评分维度"作为验证口径，v2.0 改为两层验证，�
 
 **关键约束**：第 4 段只允许把第 3 段翻译成代码，**不得在翻译之外增加逻辑**。否则算法审阅就失去意义——人审的和机器跑的不是同一件事。
 
-> **当前落地状态（如实标注）**：段 4 与段 5 的**存储层**已实现（准入十闸、注册表、services 表、codeHash、artifactKind 诚实标注为 `quickjs-wasm-payload`）；段 4 的**代码生成入口**尚未接入 UI，段 5 的**调用端点**尚未存在，段 1~3 仅有类型定义、无生成逻辑。M2 补齐（见 §7）。
+> **当前落地状态（如实标注）**：五段已端到端连通——段 1~3 生成链、段 4 准入注册（含用户侧发布 `/api/publish`：按选定方案重新生成制品并签名投递 `.register.json`）、段 5 调用端点 `POST /api/fn/{name}`（含参数化与调用审计）。**仍缺**：attestation（恒为 `none`）、quota 限流执行、retire 流程。
 
 ### 3.4 技术选型
 
@@ -604,6 +604,7 @@ v1.0 用"黑客松评分维度"作为验证口径，v2.0 改为两层验证，�
   - **同名同版本不覆盖**：静默替换会让已上线的服务悄悄换掉实现。换实现必须升版本号
   - 注册表故障不影响执行链路：读不到即当作"无注册记录"，不阻塞任务
   - 库文件 `data/registry.db` 与 `demo.db` 物理分离
+- **当前实现**：注册已有完整产品路径（B 路径）——用户在裁决卡选定一个可落地方案，`POST /api/publish` 按该方案收窄裁决重新生成规格与代码，AST 审查后打包 `RegisterEnvelope`（kind='register'）签名投递 `.register.json`；城门三重校验放行；瓮城 `processRegister` 完成登记：版本由注册表按同名额分配（`nextVersion`，调用方无权指定——那是「覆盖已上线实现」的权力），limits 一律用 `PIPELINE_LIMITS` 覆盖（信封里没有这个字段，写了也不作数），随后 registerFunction → registerService → promoteService 一条龙上线。回执经 `TaskSuccess.registered` 返回（name/version/codeHash/specId/serviceStatus）。
 
 #### FR-606 服务实例与证明 `◐`
 
@@ -614,7 +615,7 @@ v1.0 用"黑客松评分维度"作为验证口径，v2.0 改为两层验证，�
   - 注册默认 `draft`——"制品已生成"与"已对外提供服务"在审计上是两个事件，上线须显式 promote
   - 配额默认 60 req/min、并发 4
   - `attestation.mode` 如实标注：当前仅 `none`（无证明），M3 目标 `hardware`
-- **当前实现**：表结构与 `registerService` 已就绪；`promoteService` + `pnpm promote` 完成上线动作，`status` 可为 `active`；调用入口为域 1 的 `POST /api/fn/{name}`（信封经城门验签后摆渡）。**仍缺**：`attestation` 恒为 `none`；`quota` 字段已定义但未做限流执行；无 retire 流程。
+- **当前实现**：表结构与 `registerService` 已就绪；`promoteService` + `pnpm promote` 完成上线动作，`status` 可为 `active`；调用入口为域 1 的 `POST /api/fn/{name}`（信封经城门验签后摆渡）。B 路径（`/api/publish`）的注册在瓮城内完成「登记 → 挂服务 → 上线」三步，注册即 active——draft 对外调不到，发布流程不落地为中间态。**仍缺**：`attestation` 恒为 `none`；`quota` 字段已定义但未做限流执行；无 retire 流程。
 
 #### FR-607 参数化调用与调用审计 `◐`
 
@@ -669,7 +670,7 @@ v1.0 用"黑客松评分维度"作为验证口径，v2.0 改为两层验证，�
   - 每个 active 服务可导出接口说明：端点、入参、输出 schema、caveats、codeHash、证明模式
   - 调用方可凭 codeHash 校验"跑的是不是注册过的那份代码"
   - 契约中必须携带边界声明，不得只给 happy path
-- **当前实现**：调用端点 `POST /api/fn/{name}` 接受 `{ version?, params }`，返回 `{ taskId }`，结果经 `/api/result/{taskId}` 取回；拒绝未上线服务（`FUNCTION_NOT_LIVE`）与未注册函数（`FUNCTION_NOT_FOUND`）。**仍缺**：契约文档导出（入参/输出 schema 未渲染成对外说明书）、响应里未回传 `codeHash` 供调用方核对。
+- **当前实现**：调用端点 `POST /api/fn/{name}` 接受 `{ version?, params }`，返回 `{ taskId }`，结果经 `/api/result/{taskId}` 取回；拒绝未上线服务（`FUNCTION_NOT_LIVE`）与未注册函数（`FUNCTION_NOT_FOUND`）。`codeHash` 已随成功结果回传（`TaskSuccess.codeHash`，调用路径与注册回执均带），边界声明随结果同路返回。**仍缺**：契约文档导出（入参/输出 schema 未渲染成对外说明书）。
 
 ---
 

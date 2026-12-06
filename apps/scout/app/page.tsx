@@ -6,7 +6,7 @@
  *  （≤15s，限额均取自 shared LIMITS）；状态面板的域推进按时间推断（协议无逐域进度
  *  通道，gate 阶段时长 ≈ 签名配对等待 + 摆渡延迟，见 GATE_PHASE_MS）。 */
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { Alert, Button, Drawer, Empty, Input, Spin, Tag, Typography } from 'antd';
+import { Alert, Button, Drawer, Empty, Input, Modal, Spin, Tag, Typography } from 'antd';
 import Link from 'next/link';
 import { loadLlmOverride } from '@/lib/llm-config';
 import {
@@ -139,6 +139,11 @@ export default function Home() {
   const [conversationTitle, setConversationTitle] = useState<string | null>(null);
   // 澄清回答累计（FR-601）：只存人点过的答案，且随「新建对话 / 换问题」清空。
   const [pendingAnswers, setPendingAnswers] = useState<ClarifyAnswer[]>([]);
+  // 发布（B 路径）：人在裁决卡上选了一个可落地方案，弹窗收函数名，POST /api/publish 后
+  // 沿用 /api/result 轮询等注册回执（outcome.registered）。
+  const [publishTarget, setPublishTarget] = useState<{ itemKey: number; taskId: string; plan: string } | null>(null);
+  const [fnName, setFnName] = useState('');
+  const [publishing, setPublishing] = useState(false);
 
   useEffect(() => {
     setUiConfigured(loadLlmOverride() !== null);
@@ -485,6 +490,64 @@ export default function Home() {
     }
   };
 
+  /** 打开发布弹窗（B 路径）：记录从哪张裁决卡的哪一轮、选了哪个方案。 */
+  const openPublish = (itemKey: number, taskId: string, plan: string): void => {
+    setFnName('');
+    setPublishTarget({ itemKey, taskId, plan });
+  };
+
+  /** 确认发布：为选定方案生成函数制品并注册进瓮城。
+   *  与 ask/respec 的区别：成功回执是「已登记」（outcome.registered），不是数据行——
+   *  注册轮次照常进气泡与轮询，ResultView 会把 registered 字段渲染成函数回执。 */
+  const confirmPublish = async (): Promise<void> => {
+    const target = publishTarget;
+    const name = fnName.trim();
+    if (!target || !name || publishing) return;
+    if (!/^[a-z0-9][a-z0-9-]{1,63}$/.test(name)) {
+      patchItem(target.itemKey, { text: '函数名须为 2-64 位小写字母、数字或连字符', error: true });
+      return;
+    }
+    setPublishing(true);
+    const sysKey = pushItem({ role: 'system', text: `正在按方案生成函数 ${name} 并注册…` });
+    setCodeView({ state: 'pending' });
+    setPhase({ state: 'submitting' });
+    try {
+      const res = await fetch('/api/publish', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ taskId: target.taskId, plan: target.plan, fnName: name, llm: loadLlmOverride() ?? undefined }),
+      });
+      const data = (await res.json()) as {
+        ok: boolean;
+        stage?: string;
+        reason?: string;
+        code?: string;
+        taskId?: string;
+        spec?: AlgorithmSpec;
+      };
+      if (data.ok && data.taskId && data.spec) {
+        setPublishTarget(null);
+        setCodeView({ state: 'success', code: data.code ?? '', taskId: data.taskId });
+        patchItem(sysKey, { text: undefined, spec: data.spec, specTaskId: data.taskId });
+        setPhase({ state: 'gate' });
+        void pollLoop(data.taskId, sysKey);
+        return;
+      }
+      setPublishTarget(null);
+      setCodeView(data.code ? { state: 'blocked', code: data.code, reason: data.reason ?? '' } : { state: 'error', reason: `发布失败：${data.reason ?? ''}` });
+      patchItem(sysKey, { text: `发布失败（${data.stage ?? 'request'}）：${data.reason ?? ''}`, error: true });
+      setPhase({ state: 'blocked', domain: 'scout' });
+    } catch (err) {
+      setPublishTarget(null);
+      const reason = `发布失败：${err instanceof Error ? err.message : String(err)}`;
+      setCodeView({ state: 'error', reason });
+      patchItem(sysKey, { text: reason, error: true });
+      setPhase({ state: 'blocked', domain: 'scout' });
+    } finally {
+      setPublishing(false);
+    }
+  };
+
   const renderSystem = (it: ChatItem): ReactNode => {
     // 澄清卡优先于一切：此时既没有结果也没有错误，只有「还没问清」。
     if (it.clarify) {
@@ -544,7 +607,15 @@ export default function Home() {
       // 拦截时也留在这张卡上——代码被拦说明规格与实际代码对不上，正是该改规格的时刻。
       return (
         <div>
-          {it.verdict ? <VerdictCard verdict={it.verdict} /> : null}
+          {it.verdict && it.specTaskId ? (
+            <VerdictCard
+              verdict={it.verdict}
+              publishDisabled={running || busy}
+              onPublish={(plan) => openPublish(it.key, it.specTaskId!, plan.plan)}
+            />
+          ) : it.verdict ? (
+            <VerdictCard verdict={it.verdict} />
+          ) : null}
           <SpecCard
             spec={it.spec}
             disabled={running || busy}
@@ -572,7 +643,15 @@ export default function Home() {
     if (it.outcome) {
       return (
         <div>
-          {it.verdict ? <VerdictCard verdict={it.verdict} /> : null}
+          {it.verdict && it.specTaskId ? (
+            <VerdictCard
+              verdict={it.verdict}
+              publishDisabled={running || busy}
+              onPublish={(plan) => openPublish(it.key, it.specTaskId!, plan.plan)}
+            />
+          ) : it.verdict ? (
+            <VerdictCard verdict={it.verdict} />
+          ) : null}
           <ResultView outcome={it.outcome} caveats={it.caveats} />
         </div>
       );
@@ -750,6 +829,31 @@ export default function Home() {
           </div>
         </div>
       </div>
+      {/* 发布弹窗（B 路径）：为选定方案取一个函数名。函数名是长期对外承诺，
+          服务端会按同一规则校验——这里的前端校验只为少一次徒劳往返。 */}
+      <Modal
+        title={`注册函数（方案：${publishTarget?.plan ?? ''}）`}
+        open={publishTarget !== null}
+        onOk={() => void confirmPublish()}
+        onCancel={() => setPublishTarget(null)}
+        okText="注册"
+        cancelText="取消"
+        confirmLoading={publishing}
+        okButtonProps={{ disabled: !/^[a-z0-9][a-z0-9-]{1,63}$/.test(fnName.trim()) }}
+        destroyOnClose
+      >
+        <div style={{ marginBottom: 12, fontSize: 12, color: 'var(--text-secondary)' }}>
+          将按该方案重新生成规格与代码，通过审查后注册进瓮城；版本号由注册表分配。注册成功后可反复调用
+          POST /api/fn/{'{name}'}。
+        </div>
+        <Input
+          value={fnName}
+          onChange={(e) => setFnName(e.target.value)}
+          placeholder="函数名：小写字母、数字、连字符，如 club-count-by-city"
+          maxLength={64}
+          onPressEnter={() => void confirmPublish()}
+        />
+      </Modal>
       {/* 历史对话抽屉：按会话列出（标题 / 轮次 / 状态 / 时间），点任一条整段回放，可继续编辑重跑 */}
       <Drawer
         title="历史对话"

@@ -2,8 +2,9 @@
  *  taskId = UUID v4；签名载荷 = 投递文件原始字节（不做编码/换行归一化，与文件字节同源）；
  *  私钥自 SCOUT_PRIVATE_KEY_PATH 加载（PKCS#8 PEM，不硬编码）；
  *  .sig = 64 字节签名的小写 hex（128 字符，承 M3 城门验签契约）。
- *  两种投递物共用本通道：.task.ts（一次性代码）与 .call.json（带参调用已注册函数）。
- *  调用信封整份被签名，因此 service/version/params 都在验签范围内，途中改参即验签失败。 */
+ *  三种投递物共用本通道：.task.ts（一次性代码）、.call.json（带参调用已注册函数）
+ *  与 .register.json（注册制品请求）。信封整份被签名，因此注册请求里的代码、清单、
+ *  函数名都在验签范围内，途中改任何一处即验签失败。 */
 import { mkdirSync, readFileSync, writeFileSync, renameSync, existsSync } from 'node:fs';
 import path from 'node:path';
 import { randomUUID, createPrivateKey, sign, type KeyObject } from 'node:crypto';
@@ -11,10 +12,12 @@ import {
   DIRS,
   ENV_KEYS,
   callFileName,
+  registerFileName,
   taskFileName,
   sigFileName,
   type CallEnvelope,
   type ExportSignature,
+  type RegisterEnvelope,
   type SchemaField,
   type TaskEnvelope,
   type TaskId,
@@ -97,4 +100,11 @@ export function signAndDeliver(code: string, spec?: TaskSpecInput): DeliveryResu
  *  只声明「调哪个函数、带什么参数」，实现由域 3 按 codeHash 从注册表取。 */
 export function signAndDeliverCall(envelope: CallEnvelope): DeliveryResult {
   return deliver(callFileName, JSON.stringify(envelope));
+}
+
+/** 注册制品投递（B 路径）：整份注册信封（代码 + 清单 + 函数名）签名后摆渡。
+ *  域 1 不指定版本、不声明资源上限——版本由注册表按同名额分配，limits 由平台预算覆盖，
+ *  这两项写在信封里就等于把「覆盖已上线实现」与「给自己放宽预算」的权力发给了生成侧。 */
+export function signAndDeliverRegister(envelope: RegisterEnvelope): DeliveryResult {
+  return deliver(registerFileName, JSON.stringify(envelope));
 }

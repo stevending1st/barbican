@@ -5,7 +5,7 @@
  *  失败 → 红色 Alert（FR-404：标题「瓮城拦截」、展示拦截域，文案将错误码映射为
  *  用户可懂表述，不暴露内部实现细节）。 */
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Alert, Empty, Segmented, Table } from 'antd';
+import { Alert, Empty, Segmented, Table, Typography } from 'antd';
 import * as echarts from 'echarts';
 import { DOMAIN_LABELS, type DbRow, type TaskFailure, type TaskOutcome, type TaskSuccess } from '@barbican/shared';
 import { useTheme } from './ThemeProvider';
@@ -107,6 +107,8 @@ const FRIENDLY_MESSAGES: Record<string, string> = {
   SANDBOX_ERROR: '代码未通过沙箱安全校验，已拦截',
   PARAM_INVALID: '入参不符合函数契约，调用被拒绝（未执行）',
   OUTPUT_CONTRACT_VIOLATION: '结果与函数契约不一致，已拒绝返回',
+  REGISTER_PAYLOAD_INVALID: '注册请求格式不合法，已拒绝登记',
+  REGISTER_REJECTED: '函数未通过注册准入，未登记',
   UNKNOWN: '任务处理异常，已拦截',
 };
 
@@ -122,8 +124,38 @@ function FailureAlert({ failure }: { failure: TaskFailure }) {
   );
 }
 
+function RegisteredView({ receipt }: { receipt: NonNullable<TaskSuccess['registered']> }) {
+  const { Text } = Typography;
+  return (
+    <Alert
+      type="success"
+      showIcon
+      message={`已注册为函数 ${receipt.name}@${receipt.version}`}
+      description={
+        <div style={{ fontSize: 12, lineHeight: 1.8 }}>
+          <div>
+            这是一个可反复调用的函数，不再是单次分析。调用方式：
+            <Text code style={{ fontSize: 12 }}>
+              POST /api/fn/{receipt.name}
+            </Text>
+            （服务状态：{receipt.serviceStatus === 'active' ? '已上线' : receipt.serviceStatus}）
+          </div>
+          <div style={{ color: 'var(--text-secondary, #8c8c8c)' }}>
+            制品哈希 {receipt.codeHash.slice(0, 24)}… · 每次调用都会核对「跑的是哪份代码」，并随结果返回边界声明。
+          </div>
+        </div>
+      }
+    />
+  );
+}
+
 function SuccessView({ success }: { success: TaskSuccess }) {
-  const rows = success.rows;
+  // 注册回执优先：注册不是一次执行，rows 恒为空——落进「查询结果为空」会让回执看起来像失败。
+  if (success.registered) return <RegisteredView receipt={success.registered} />;
+  return <RowsView rows={success.rows} />;
+}
+
+function RowsView({ rows }: { rows: DbRow[] }) {
   const [view, setView] = useState<'chart' | 'table'>('chart');
   // rows 随消息一次性写入 state，引用稳定 → useMemo 保证 spec 稳定，图表不反复重建。
   const spec = useMemo(() => inferChart(rows), [rows]);

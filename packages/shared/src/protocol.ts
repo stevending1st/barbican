@@ -1,6 +1,6 @@
 /** 摆渡协议：任务/结果文件契约与错误码（对应 PRD FR-105 / FR-201 / FR-203 / FR-306 / FR-401）。 */
 
-import type { ExportSignature, SchemaField } from './pipeline.js';
+import type { ExportSignature, ParamSpec, SchemaField } from './pipeline.js';
 
 /** 任务标识，UUID v4（FR-105）。 */
 export type TaskId = string;
@@ -23,13 +23,20 @@ export const rejectFileName = (taskId: TaskId): string => `${taskId}.reject`;
 export const resultFileName = (taskId: TaskId): string => `${taskId}.json`;
 export const errorFileName = (taskId: TaskId): string => `${taskId}.error`;
 
-/** 投递物后缀。两种投递物共用同一条摆渡通道与同一套验签规则，区别只在域 3 的解析方式：
- *  .task.ts 是「一次性分析代码」，.call.json 是「对已注册函数的带参调用」。
- *  不把调用塞进 .task.ts：调用方不该看得到、也不该能改写函数实现，两者是不同主体的产物。 */
+/** 投递物后缀。三种投递物共用同一条摆渡通道与同一套验签规则，区别只在域 3 的解析方式：
+ *  .task.ts 是「一次性分析代码」，.call.json 是「对已注册函数的带参调用」，
+ *  .register.json 是「把一份制品登记进注册表」。
+ *
+ *  注册为什么也必须走路文件而不是 HTTP：注册表在域 3，斥候在域 1，两者之间只有单向摆渡。
+ *  让斥候直写注册表就破坏了「数据不出域」的边界，让域 3 开端口则破坏「域 3 不监听」的叙事。
+ *  注册是控制面命令，但它能走的路只有这一条——因此它成为通道上的第三种制品。 */
 export const TASK_SUFFIX = '.task.ts';
 export const CALL_SUFFIX = '.call.json';
+export const REGISTER_SUFFIX = '.register.json';
 /** 带参数调用：签名覆盖整份信封，因此 service/params 都在验签范围内，无法在摆渡途中被改参。 */
 export const callFileName = (taskId: TaskId): string => `${taskId}${CALL_SUFFIX}`;
+/** 注册投递：整份信封（含代码与清单）都在签名范围内，途中换掉其中一半即验签失败。 */
+export const registerFileName = (taskId: TaskId): string => `${taskId}${REGISTER_SUFFIX}`;
 
 /** 默认摆渡目录（相对仓库根，FR-201）。 */
 export const DIRS = {
@@ -61,6 +68,10 @@ export const ERROR_CODES = {
   PARAM_INVALID: 'PARAM_INVALID',
   /** 结果不符合制品契约（列多余/列缺失/类型不符）：规格与代码分叉，结果不可归责 */
   OUTPUT_CONTRACT_VIOLATION: 'OUTPUT_CONTRACT_VIOLATION',
+  /** 注册信封不可解析或字段不合法：注册是写操作，合格的输入才允许落库 */
+  REGISTER_PAYLOAD_INVALID: 'REGISTER_PAYLOAD_INVALID',
+  /** 准入未通过或注册表拒绝（重名同版本、写入失败）：制品未落库，不得上线 */
+  REGISTER_REJECTED: 'REGISTER_REJECTED',
   SANDBOX_ERROR: 'SANDBOX_ERROR',
   UNKNOWN: 'UNKNOWN',
 } as const;
@@ -147,6 +158,92 @@ export function parseTaskEnvelope(raw: string): { ok: true; envelope: TaskEnvelo
   };
 }
 
+/** 注册制品（.register.json 的全部内容，整份被签名）。
+ *
+ *  它承载的是「把这份代码登记成可复用函数」的请求，不是一次执行。
+ *  两个字段刻意**不在**信封里：
+ *  - `version`：客户端不知道注册表里同名函数已有几个版本，让调用方指定版本等于让他决定
+ *    「这次是不是覆盖上次」——版本是注册表的职责，由域 3 按同名额分配。
+ *  - `limits`：资源上限是平台的预算，允许下发就等于允许每个制品给自己放宽预算。
+ *    域 3 收到后一律用 PIPELINE_LIMITS 覆盖，信封里写了也不作数。 */
+export interface RegisterEnvelope {
+  kind: 'register';
+  /** 生成它的算法规格。注册制品必须能回溯到人审过的那份规格——否则「人审的和机器跑的不是同一件事」。 */
+  specId: string;
+  code: string;
+  manifest: {
+    /** 函数名，须与 /api/fn/{name} 的路由段同规则，否则注册成功却调不到。 */
+    name: string;
+    summary: string;
+    inputs: ParamSpec[];
+    outputSchema: SchemaField[];
+    outputShape?: ExportSignature['outputShape'];
+    caveats: string[];
+  };
+}
+
+/** 注册信封解析：跨域拿回来的东西一律按不可信处理，逐字段校验，不做「大概能用」。
+ *
+ *  与 parseTaskEnvelope 的差别在于失败语义：那边解析失败可以退回「按纯代码执行」，
+ *  这边退回不了——注册是一次写操作，写进注册表的脏制品会长期影响对外服务。
+ *  所以这里返回具体原因，domain 3 据此拒绝并回执。 */
+export function parseRegisterEnvelope(raw: string): { ok: true; envelope: RegisterEnvelope } | { ok: false; reason: string } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { ok: false, reason: '注册信封不是合法 JSON' };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { ok: false, reason: '注册信封须为对象' };
+  const src = parsed as Record<string, unknown>;
+  if (src.kind !== 'register') return { ok: false, reason: '注册信封缺少 kind=register' };
+  if (typeof src.specId !== 'string' || src.specId.trim() === '') return { ok: false, reason: 'specId 不能为空' };
+  if (typeof src.code !== 'string' || src.code.trim() === '') return { ok: false, reason: 'code 不能为空' };
+
+  const rawManifest = src.manifest;
+  if (!rawManifest || typeof rawManifest !== 'object' || Array.isArray(rawManifest)) {
+    return { ok: false, reason: 'manifest 须为对象' };
+  }
+  const m = rawManifest as Record<string, unknown>;
+  if (typeof m.name !== 'string' || !/^[a-z0-9][a-z0-9-]{1,63}$/.test(m.name)) {
+    return { ok: false, reason: 'manifest.name 须为 2-64 位小写字母、数字或连字符' };
+  }
+  if (typeof m.summary !== 'string' || m.summary.trim() === '') return { ok: false, reason: 'manifest.summary 不能为空' };
+  if (!Array.isArray(m.inputs)) return { ok: false, reason: 'manifest.inputs 须为数组' };
+  if (!Array.isArray(m.outputSchema) || m.outputSchema.length === 0) {
+    // 空列清单无法核对任何列，注册它只会得到一个「契约校验永远跳过」的函数。
+    return { ok: false, reason: 'manifest.outputSchema 不能为空' };
+  }
+  if (!Array.isArray(m.caveats)) return { ok: false, reason: 'manifest.caveats 须为数组' };
+
+  const inputs = m.inputs.filter((x): x is ParamSpec => !!x && typeof x === 'object' && typeof (x as ParamSpec).name === 'string');
+  const outputSchema = m.outputSchema.filter(
+    (x): x is SchemaField => !!x && typeof x === 'object' && typeof (x as SchemaField).name === 'string',
+  );
+  if (outputSchema.length === 0) return { ok: false, reason: 'manifest.outputSchema 无有效字段' };
+
+  const shape = m.outputShape;
+  const outputShape: ExportSignature['outputShape'] | undefined =
+    shape === 'array' || shape === 'object' || shape === 'scalar' ? shape : undefined;
+
+  return {
+    ok: true,
+    envelope: {
+      kind: 'register',
+      specId: src.specId,
+      code: src.code,
+      manifest: {
+        name: m.name,
+        summary: m.summary,
+        inputs,
+        outputSchema,
+        ...(outputShape ? { outputShape } : {}),
+        caveats: m.caveats.filter((c): c is string => typeof c === 'string' && c.trim() !== ''),
+      },
+    },
+  };
+}
+
 /** 城门拦截凭证载荷：域 2 写入 {taskId}.reject，域 3 读取后翻译为 domain:'gate' 的 TaskFailure。 */
 export interface GateReject {
   taskId: TaskId;
@@ -165,6 +262,16 @@ export interface TaskSuccess {
   /** 边界声明（FR-603）：已注册制品由注册表提供，一次性分析由算法规格提供。
    *  必须随结果返回，不能只在文档里写一次。 */
   caveats?: string[];
+  /** 注册通道的回执：本次不是一次执行，而是「制品已登记」。有它才说明成功的含义不同——
+   *  调用方拿到的不是数据，是一个可以反复调用的函数名。 */
+  registered?: {
+    name: string;
+    version: string;
+    codeHash: string;
+    specId: string;
+    /** 服务实例状态（active 才算真正对外可用；draft 只表示挂上了服务）。 */
+    serviceStatus: string;
+  };
 }
 
 /** 失败结果（FR-306：写入 tmp/results/{taskId}.error），message 已脱敏（FR-305）。 */

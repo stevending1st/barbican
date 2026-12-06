@@ -12,6 +12,8 @@ import {
   ENV_KEYS,
   ERROR_CODES,
   LIMITS,
+  PIPELINE_LIMITS,
+  REGISTER_SUFFIX,
   TASK_SUFFIX,
   formatIssues,
   resultFileName,
@@ -20,6 +22,7 @@ import {
   validateOutput,
   validateParams,
   parseTaskEnvelope,
+  parseRegisterEnvelope,
   type CallEnvelope,
   type DbRow,
   type ErrorCode,
@@ -34,7 +37,14 @@ import { createDbBridge } from './db.js';
 import { createSandboxRunner } from './sandbox.js';
 import { sanitizeRows, sanitizeText } from './sanitize.js';
 import { applyPrivacy, loadSalt } from './privacy.js';
-import { recordInvocation, resolveCallable } from './registry.js';
+import {
+  nextVersion,
+  promoteService,
+  recordInvocation,
+  registerFunction,
+  registerService,
+  resolveCallable,
+} from './registry.js';
 
 const log = (...args: unknown[]) => console.log('[瓮城]', ...args);
 
@@ -146,6 +156,7 @@ async function main(): Promise<void> {
     const base = path.basename(taskPath);
     // 两种投递物共用同一条通道与同一套验签：.task.ts 是一次性分析代码，.call.json 是
     // 带参调用已注册函数。区别只在域 3 的解析方式，校验规则一字不改。
+    // .register.json 不在此处理——注册是一次写操作，不进沙箱，见 processRegister。
     const isCall = base.endsWith(CALL_SUFFIX);
     if (!isCall && !base.endsWith(TASK_SUFFIX)) return;
     const taskId = base.slice(0, isCall ? -CALL_SUFFIX.length : -TASK_SUFFIX.length);
@@ -286,6 +297,85 @@ async function main(): Promise<void> {
     }
   };
 
+  /** 注册通道（B 路径）：.register.json 不进沙箱、不产生数据出口——它是一次写操作，
+   *  把制品登记进注册表并挂上服务。三条不可省：版本由注册表按同名额分配（调用方无权
+   *  决定覆盖）；limits 一律用平台预算覆盖（信封里根本没有这个字段，写了也不作数）；
+   *  注册完立即 promote——draft 状态的函数 /api/fn 解析不到，注册就成了摆设。 */
+  const processRegister = (registerPath: string): void => {
+    const base = path.basename(registerPath);
+    const taskId = base.slice(0, -REGISTER_SUFFIX.length);
+    let outcome: TaskOutcome;
+    const t0 = Date.now();
+    try {
+      const parsed = parseRegisterEnvelope(readFileSync(registerPath, 'utf8'));
+      if (!parsed.ok) throw new DeliveryError(ERROR_CODES.REGISTER_PAYLOAD_INVALID, parsed.reason);
+      const { specId, code, manifest: declared } = parsed.envelope;
+
+      const manifest: FunctionManifest = {
+        name: declared.name,
+        version: nextVersion(declared.name),
+        summary: declared.summary,
+        specId,
+        inputs: declared.inputs,
+        outputSchema: declared.outputSchema,
+        outputShape: declared.outputShape ?? 'array',
+        limits: {
+          maxMemoryBytes: PIPELINE_LIMITS.maxMemoryBytes,
+          maxExecMs: PIPELINE_LIMITS.maxExecMs,
+          maxResultRows: PIPELINE_LIMITS.maxResultRows,
+        },
+        // 规格是人写的，不保证不含号码：与调用路径的 caveats 出口同样过一遍脱敏。
+        caveats: declared.caveats.map(sanitizeText),
+      };
+
+      const reg = registerFunction({ code, manifest });
+      if (!reg.ok) {
+        // 准入清单随原因一并带回：生成侧能按条目修正，而不是收到一句「不通过」。
+        throw new DeliveryError(ERROR_CODES.REGISTER_REJECTED, reg.reason);
+      }
+      const svc = registerService(reg.fn.id, { endpoint: `/api/fn/${manifest.name}` });
+      if (!svc.ok) throw new DeliveryError(ERROR_CODES.REGISTER_REJECTED, svc.reason);
+      const promoted = promoteService(manifest.name, manifest.version);
+
+      outcome = {
+        taskId,
+        ok: true,
+        rows: [],
+        registered: {
+          name: manifest.name,
+          version: manifest.version,
+          codeHash: reg.fn.codeHash,
+          specId,
+          serviceStatus: promoted.ok ? promoted.service.status : svc.service.status,
+        },
+        caveats: manifest.caveats,
+      };
+    } catch (err) {
+      const code: ErrorCode = err instanceof DeliveryError ? err.code : ERROR_CODES.UNKNOWN;
+      outcome = {
+        taskId,
+        ok: false,
+        code,
+        message: sanitizeText(err instanceof Error ? err.message : String(err)),
+        domain: 'barbican',
+      };
+    }
+
+    const outName = writeOutcome(taskId, outcome);
+    try {
+      unlinkSync(registerPath);
+    } catch {
+      log(`警告: 注册文件已不存在或无法删除: ${base}`);
+    }
+
+    if (outcome.ok && outcome.registered) {
+      const r = outcome.registered;
+      log(`注册完成 ${r.name}@${r.version}（service=${r.serviceStatus} · ${Date.now() - t0}ms）→ tmp/results/${outName}`);
+    } else {
+      log(`注册失败（${outcome.ok ? '?' : outcome.code}: ${outcome.ok ? '' : outcome.message}）→ tmp/results/${outName}`);
+    }
+  };
+
   /** 城门拦截凭证（FR-404）：不执行沙箱，直接翻译为 domain:'gate' 的 error outcome。 */
   const processReject = (rejectPath: string): void => {
     const base = path.basename(rejectPath);
@@ -320,11 +410,13 @@ async function main(): Promise<void> {
     const base = path.basename(file);
     if (base.endsWith(TASK_SUFFIX) || base.endsWith(CALL_SUFFIX)) {
       chain = chain.then(() => processTask(file)).catch((err) => log('任务处理异常:', err));
+    } else if (base.endsWith(REGISTER_SUFFIX)) {
+      chain = chain.then(() => processRegister(file)).catch((err) => log('注册处理异常:', err));
     } else if (base.endsWith('.reject')) {
       chain = chain.then(() => processReject(file)).catch((err) => log('任务处理异常:', err));
     }
   });
-  log(`监听 inbound 任务/调用/拦截凭证: ${inboundDir}`);
+  log(`监听 inbound 任务/调用/注册/拦截凭证: ${inboundDir}`);
 
   const shutdown = () => {
     void watcher.close().then(() => {

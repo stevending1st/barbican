@@ -258,6 +258,33 @@ export function findByNameVersion(name: string, version: string): RegisteredFunc
   }
 }
 
+/** 同名的下一个补丁版本。
+ *
+ *  版本为什么由注册表分配、而不是由生成侧指定：生成侧看不到注册表里同名已有几个版本，
+ *  让它填版本等于让它决定「这次是不是覆盖上次」——那是替换已上线实现的权力，
+ *  不该随一次生成发出去。同名的语义是「同一个能力又修了一次」，因此只递增末位，
+ *  主次版本留给将来的破坏性变更与新能力。
+ *  注册表不可用时返回 1.0.0：此时 registerFunction 也会失败，这里给什么都不会落库。 */
+export function nextVersion(name: string): string {
+  const db = getDb();
+  if (!db) return '1.0.0';
+  try {
+    const rows = db.prepare('SELECT version FROM functions WHERE name = ?').all(name) as { version: string }[];
+    if (rows.length === 0) return '1.0.0';
+    const parse = (v: string): [number, number, number] => {
+      const m = /^(\d+)\.(\d+)\.(\d+)/.exec(v);
+      return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : [0, 0, 0];
+    };
+    const max = rows
+      .map((r) => parse(r.version))
+      .sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2])
+      .pop() ?? [1, 0, 0];
+    return `${max[0]}.${max[1]}.${max[2] + 1}`;
+  } catch {
+    return '1.0.0';
+  }
+}
+
 export function listFunctions(limit = 50): RegisteredFunction[] {
   const db = getDb();
   if (!db) return [];

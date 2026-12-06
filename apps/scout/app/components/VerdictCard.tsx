@@ -8,7 +8,7 @@
  *
  *  探针没跑成时显示「未裁决」而不是「可行」：与出口侧「空结果≠核对通过」同一条原则，
  *  不把「不知道」说成「可以」。 */
-import { Alert, Tag, Tooltip } from 'antd';
+import { Alert, Button, Tag, Tooltip } from 'antd';
 import { USAGE_SCOPE_LABELS, type FeasibilityVerdict, type PlanAssessment } from '@barbican/shared';
 
 const DECISION_STYLE: Record<
@@ -30,7 +30,15 @@ const SCORE_LABELS: { key: keyof FeasibilityVerdict['scores']; label: string; in
 
 const pct = (n: number): string => `${Math.round(n * 100)}%`;
 
-function PlanRow({ plan }: { plan: PlanAssessment }) {
+function PlanRow({
+  plan,
+  onPublish,
+  publishDisabled,
+}: {
+  plan: PlanAssessment;
+  onPublish?: (plan: PlanAssessment) => void;
+  publishDisabled?: boolean;
+}) {
   const landable = plan.landableRegions > 0;
   return (
     <div
@@ -73,11 +81,29 @@ function PlanRow({ plan }: { plan: PlanAssessment }) {
       <div style={{ fontSize: 12, color: 'var(--text-secondary)', whiteSpace: 'nowrap', paddingTop: 2 }}>
         {plan.bestRegion ?? '—'}
       </div>
+      {onPublish && landable ? (
+        <div style={{ gridColumn: '1 / -1', paddingTop: 2 }}>
+          {/* 选方案入口（B 路径）：只有被探针核实可落地的方案才给注册入口——
+              注册是长期承诺，把算不出来的方案登记成函数等于对外卖一个空承诺。 */}
+          <Button size="small" disabled={publishDisabled} onClick={() => onPublish(plan)}>
+            注册为函数…
+          </Button>
+        </div>
+      ) : null}
     </div>
   );
 }
 
-export function VerdictCard({ verdict }: { verdict: FeasibilityVerdict }) {
+export function VerdictCard({
+  verdict,
+  onPublish,
+  publishDisabled,
+}: {
+  verdict: FeasibilityVerdict;
+  /** 选定方案后的回调（B 路径）。缺省 = 该轮不可发布（无留档 taskId），不渲染按钮。 */
+  onPublish?: (plan: PlanAssessment) => void;
+  publishDisabled?: boolean;
+}) {
   const style = DECISION_STYLE[verdict.decision];
   const plans = verdict.plans ?? [];
 
@@ -140,7 +166,7 @@ export function VerdictCard({ verdict }: { verdict: FeasibilityVerdict }) {
       {plans.length > 0 ? (
         <div style={{ marginTop: 6 }}>
           {plans.map((p) => (
-            <PlanRow key={p.plan} plan={p} />
+            <PlanRow key={p.plan} plan={p} onPublish={onPublish} publishDisabled={publishDisabled} />
           ))}
         </div>
       ) : null}

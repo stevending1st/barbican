@@ -561,3 +561,12 @@ export function getConversation(id: string, maxTurns = 100): ConversationDetail 
     return null;
   }
 }
+
+/** 仅供测试：关闭连接（避免测试进程挂着 WAL 文件不释放，临时目录删不掉）。 */
+export function closeSessionsForTest(): void {
+  if (holder.db) {
+    holder.db.close();
+    holder.db = null;
+    holder.version = 0;
+  }
+}
