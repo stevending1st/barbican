@@ -39,6 +39,9 @@ export interface IntentSpec {
   /** 原始表述，留档用（用户原话，不作解析依据）。 */
   raw: string;
   subject: SubjectRef;
+  /** subject.kind 的来源：model=模型抽取；inferred=模型未给，系统按原话线索推断。
+   *  粒度直接决定合规边界（个人 → §1.4 硬拒），所以必须能回答「这个判定是谁做的」。 */
+  subjectKindSource?: 'model' | 'inferred';
   /** 目标：要回答什么问题。允许自然语言，但必须可与 outputForm 对应。 */
   objective: string;
   outputForm: OutputForm;

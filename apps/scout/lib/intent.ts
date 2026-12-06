@@ -7,7 +7,7 @@
  *
  *  两条路径都不填 usage：用途由人确认，模型连提议都只是 proposedUsage（界面高亮用）。
  */
-import { emptyDraft, inferObjective, normalizeIntentDraft, type IntentDraft } from '@barbican/shared';
+import { emptyDraft, normalizeIntentDraft, type IntentDraft } from '@barbican/shared';
 import { chatComplete, matchMockFixture, resolveLlm, type MockFixtureKey } from './llm';
 import type { LlmOverride } from './llm-config';
 
@@ -24,7 +24,10 @@ export const INTENT_SYSTEM_PROMPT = [
   '  "constraints": ["用户明示的时间窗、地区、口径等"]',
   '}',
   '铁律：',
-  '1. 只复述用户明确表达的内容。用户没说判断对象，subject.kind 就给 null，不要替他选。',
+  '1. subject.kind 是判断对象的粒度。用户没有直接说时，按原话线索推断：',
+  '   提到城市/小区/片区/地区/分布/排名 → region；提到这个人/身份证/涉诉/失信 → person；',
+  '   提到公司/企业/信用代码/经营异常 → organization；提到事故/案件/某笔交易 → event；都不像 → other。',
+  '   不要给 null——这个字段由系统兜底推断并回显，不值得为它多问一轮。',
   '2. 用户没说要什么形态的结论，outputForm 给 null。',
   '3. usageGuess 只是你的推测，用于给用户一个默认选项；不要写进别的字段。',
   '4. objective 必须忠实于原话，不得扩展需求、不得加入用户没提的分析维度。',
@@ -74,10 +77,10 @@ export async function extractIntent(question: string, override?: LlmOverride): P
   const llm = resolveLlm(override);
   if (llm.provider === 'mock') {
     const partial = MOCK_INTENTS[matchMockFixture(question)](question);
-    const draft = { ...emptyDraft(question), ...partial };
-    // 与真实路径同一条兜底：夹具没给目标时也从原话摘——夹具只服务演示，
-    // 不该比模型更保守，否则同一条需求在两种模式下会被问不同的问题。
-    return { ok: true, draft: { ...draft, objective: draft.objective ?? inferObjective(question) } };
+    // 夹具产物也走同一套收口。此前它只做 `??` 兜底，于是「夹具给的 person」绕过了
+    // 聚合修正——同一句话在夹具模式下被判个体核查、在模型模式下判地区，两种模式给出
+    // 相反结论。两套规则迟早会分叉，这里已经分叉过一次。
+    return { ok: true, draft: normalizeIntentDraft(partial, question) };
   }
 
   try {

@@ -54,7 +54,10 @@ export const USAGE_SCOPE_LABELS: Record<UsageScope, { label: string; hint: strin
 export interface IntentDraft {
   /** 用户原话，留档用，不参与解析。 */
   raw: string;
+  /** 模型抽取；模型没给或与确定性推断冲突时由系统修正（见 inferSubjectKind）。 */
   subjectKind: SubjectKind | null;
+  /** 上面那个粒度是谁定的：model=模型原值，inferred=系统推断（含修正模型的情形）。 */
+  subjectKindSource?: 'model' | 'inferred';
   identityFactors: string[];
   objective: string | null;
   outputForm: OutputForm | null;
@@ -169,6 +172,71 @@ export function inferObjective(raw: string): string | null {
   return t.slice(0, 300);
 }
 
+/** 主体线索。顺序即优先级，**刻意往严判**：把聚合问题误判成个体，最多多一道确认；
+ *  把个体误判成聚合，则会放过一条个体核查——那是绕开 §1.4。
+ *  「手机号」「个人征信」这类词不收：它们在聚合语境里同样常见（「各城市手机号覆盖率」），
+ *  收进来会把正常的数据统计判成个体核查。只收真正指向单个主体的表述。 */
+const PERSON_HINTS = /身份证|姓名|这个人|该人|某人|本人|涉诉|犯罪记录|违法记录|行政处罚|失信被执行人/;
+const ORG_HINTS = /企业|公司|法人|统一社会信用代码|营业执照|这家店|这家公司|该企业|经营异常/;
+const REGION_HINTS = /城市|地区|省份|省会|小区|片区|商圈|街道|园区|区域|地方|哪里|哪儿|分布|排名|对比|全国|各省|市场/;
+const EVENT_HINTS = /事故|事件|案件|某次|这笔|该笔/;
+
+/** 聚合信号：出现这些词说明要的是统计口径，不是对某个主体的判定。
+ *  「统计各城市个人征信查询次数」提到个人相关字段，但它是地区级分析——
+ *  这类需求被判成个体核查，等于把正常的数据统计挡在门外。 */
+const AGGREGATE_HINTS = /统计|分布|排名|对比|覆盖率|占比|趋势|总量|平均|汇总|各(城市|省|地区|行业|地市)/;
+/** 单数指代：出现它就不是聚合，即便同时有聚合词（「张三有多少次涉诉」）。 */
+const SINGULAR_HINTS = /这个人|该人|某人|本人|该企业|这家公司|这家店/;
+/** 名单类：要的是逐条主体，本质是个体信息的集合，不能被聚合词压倒。 */
+const LIST_HINTS = /哪些人|哪些个人|名单|清单|明细/;
+
+/** 身份因子线索：只用于把「要申请什么键」写进规格，不参与任何判定。
+ *  此前它被当成必答项追问，但追问并不改变结果——只有需要指认单个主体时才真的用得上。 */
+const FACTOR_HINTS: Array<[RegExp, string]> = [
+  [/身份证/, 'id_card'],
+  [/手机号|手机|电话/, 'phone'],
+  [/统一社会信用代码|信用代码/, 'uscc'],
+  [/营业执照|企业名称|公司名/, 'org_name'],
+  [/姓名/, 'name'],
+];
+
+/** 从原话推出判断对象粒度。
+ *
+ *  这件事被做成反问项是错的：用户说「选哪个小区」，已经表达了地区粒度，只是没说
+ *  「我要按地区分析」这句元话。把「缺少一句元话」当成「缺少意图」，等于要求用户
+ *  用系统的内部字段重述自己的需求——那是把需求分析推回给他。
+ *  所以这里改为推断，永不返回 null：推不出时落到 `other`（最宽松的合法取值，
+ *  既不触发 §1.4，也不要求身份因子），而不是拿一个问题拦住整条链路。
+ *  推断结果会随 IntentSpec 回显，人看得到、也能发现偏差。
+ *
+ *  聚合压倒个体是这条规则的关键：提到「涉诉」「个人征信」不等于要判某个人。
+ *  判据是**有没有单数指代、有没有名单诉求**——「统计各城市涉诉数量」是地区级分析，
+ *  「查张三的涉诉记录」才是个体核查。 */
+export function inferSubjectKind(raw: string, objective?: string | null): SubjectKind {
+  const text = `${raw} ${objective ?? ''}`;
+  const personish = PERSON_HINTS.test(text);
+  const aggregate = AGGREGATE_HINTS.test(text) && !SINGULAR_HINTS.test(text) && !LIST_HINTS.test(text);
+  if (personish) {
+    if (!aggregate) return 'person';
+    // 聚合语境下即便提到个体字段也不按个体判；但「哪些企业」仍要落到组织。
+    return /企业|公司|法人/.test(text) ? 'organization' : 'region';
+  }
+  if (ORG_HINTS.test(text)) return 'organization';
+  if (REGION_HINTS.test(text)) return 'region';
+  if (EVENT_HINTS.test(text)) return 'event';
+  return 'other';
+}
+
+/** 从原话抽取身份因子：只在模型没给时补。缺了不阻塞——它不参与判定，
+ *  只决定规格里那句「需要哪个键才能落到个体」。 */
+export function inferIdentityFactors(raw: string): string[] {
+  const out: string[] = [];
+  for (const [re, value] of FACTOR_HINTS) {
+    if (re.test(raw) && !out.includes(value)) out.push(value);
+  }
+  return out;
+}
+
 /** 约束字段的收窄：只接受有限数。模型常把范围写成字符串（"1-20"），这种写法不猜，
  *  直接当未提供——猜错的区间会在执行期拦掉本该通过的调用，比没有区间更糟。 */
 const cleanNumber = (v: unknown): number | undefined =>
@@ -181,14 +249,25 @@ const cleanNumber = (v: unknown): number | undefined =>
 export function normalizeIntentDraft(raw: unknown, question: string): IntentDraft {
   const src = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
   const subject = (src.subject && typeof src.subject === 'object' ? src.subject : {}) as Record<string, unknown>;
-  const subjectKind = isSubjectKind(subject.kind) ? subject.kind : isSubjectKind(src.subjectKind) ? src.subjectKind : null;
+  const givenKind = isSubjectKind(subject.kind) ? subject.kind : isSubjectKind(src.subjectKind) ? src.subjectKind : null;
   const outputFormRaw = src.outputForm ?? src.output_form;
   const usageRaw = src.usage ?? src.usageGuess ?? src.usage_guess;
+  const objective = cleanString(src.objective, 300) ?? inferObjective(question);
+  const givenFactors = cleanStringList(subject.identityFactors ?? src.identityFactors, 6, 40);
+  const inferredKind = inferSubjectKind(question, objective);
+  // 粒度以推断为准：模型判 person、原话却是「统计各城市…」时，按个体拒掉等于误伤；
+  // 反向也要挡——模型判 region、原话却有单体线索（「这个城市里张三的涉诉」）时按 person 算。
+  // 模型的判断只在推断拿不准（other）时作为参考，不能让它在两个方向上取代确定性规则。
+  const subjectKind: SubjectKind =
+    inferredKind === 'person' ? 'person' : givenKind === 'person' ? inferredKind : (givenKind ?? inferredKind);
   return {
     raw: question,
+    // 粒度与目标都改为「模型给了就用、没给就推断」：这两个字段此前被当成必答项，
+    // 结果是把「用户没说元话」当成「用户没说需求」，用问题拦住整条链路。
     subjectKind,
-    identityFactors: cleanStringList(subject.identityFactors ?? src.identityFactors, 6, 40),
-    objective: cleanString(src.objective, 300) ?? inferObjective(question),
+    subjectKindSource: givenKind === subjectKind ? 'model' : 'inferred',
+    identityFactors: givenFactors.length ? givenFactors : inferIdentityFactors(question),
+    objective,
     outputForm: isOutputForm(outputFormRaw) ? outputFormRaw : null,
     usage: null, // 铁律：模型不能替人决定用途
     proposedUsage: isUsageScope(usageRaw) ? usageRaw : null,
@@ -208,10 +287,6 @@ export function checkIntentCompliance(draft: Pick<IntentDraft, 'subjectKind' | '
   }
   return null;
 }
-
-/** 派生：个体级对象才要求身份因子。地区/事件类聚合没有个体主键也讲得通。 */
-const needsIdentityFactors = (kind: SubjectKind | null): boolean =>
-  kind === 'person' || kind === 'organization';
 
 /** 意图策略：决定「用途没指定时怎么办」。
  *
@@ -271,47 +346,30 @@ export function inferOutputForm(draft: Pick<IntentDraft, 'objective' | 'subjectK
 }
 
 /** 判定草稿是否已澄清，并把缺的变成问题。
- *  只问「只有用户知道」的两件事：对象粒度、要回答什么。形态由系统推定；用途则取决于策略——
- *  设了缺省就不问（缺省值自报来源），没设缺省就必须问（策略为 ASK_USAGE_POLICY）。 */
+ *
+ *  **只问一件事：要回答什么。** 粒度与形态都是技术判断，由系统推断并回显；
+ *  用途取决于策略——设了缺省就不问（自报来源），没设缺省就必须问。
+ *
+ *  这里曾经问「这次判断的对象是什么粒度？」，那是错的。用户说「选哪个小区」
+ *  已经表达了地区粒度，只是没说「我要按地区分析」这句元话；再让他从
+ *  「个人/企业/地区/事件/其他」里挑一个，等于要求他用系统的内部字段重述需求。
+ *  判断标准不是「这个问题重不重要」，而是「它能不能从原话推出来」——
+ *  推得出来的事，不该拿来拦住整条链路。 */
 export function assessIntent(draft: IntentDraft, policy: IntentPolicy = FALLBACK_INTENT_POLICY): IntentAssessment {
+  // 粒度由原话推断后再判合规：以「草稿里没这个字段」为由跳过 §1.4，等于留了一道后门。
+  // 且取**更严**的一侧：模型判成地区、原话却有单体线索时（「这个城市里张三的涉诉」），
+  // 不能因为模型松就放过。误伤一条聚合统计的代价，远小于放过一条个体核查。
+  const inferredKind = inferSubjectKind(draft.raw, draft.objective);
+  const kind: SubjectKind =
+    draft.subjectKind === 'person' || inferredKind === 'person' ? 'person' : (draft.subjectKind ?? inferredKind);
   // 合规判定用生效用途：设了缺省时，个人对象在提问之前就该被拒——
   // 若等到人「确认用途」才判，系统会先陪他走完一轮问答再拒绝，多此一举且误导。
   // 没设缺省时无从判定，必须先问出用途再判。
   const effectiveUsage = draft.usage ?? policy.defaultUsage;
-  const rejection = effectiveUsage
-    ? checkIntentCompliance({ subjectKind: draft.subjectKind, usage: effectiveUsage })
-    : null;
+  const rejection = effectiveUsage ? checkIntentCompliance({ subjectKind: kind, usage: effectiveUsage }) : null;
   if (rejection) return { complete: false, questions: [], rejection };
 
   const questions: ClarifyQuestion[] = [];
-
-  if (!draft.subjectKind) {
-    questions.push({
-      field: 'subjectKind',
-      ask: '这次判断的对象是什么粒度？',
-      why: '粒度决定要不要个体标识、能否关联到具体主体，也直接决定合规边界。选错会让后面的数据评估失去意义。',
-      options: SUBJECT_KINDS.map((k) => ({ value: k, label: SUBJECT_KIND_LABELS[k].label, hint: SUBJECT_KIND_LABELS[k].hint })),
-    });
-  }
-
-  if (needsIdentityFactors(draft.subjectKind) && draft.identityFactors.length === 0) {
-    const person = draft.subjectKind === 'person';
-    questions.push({
-      field: 'identityFactors',
-      ask: person ? '用哪些身份因子把记录关联到人？' : '用哪些标识把记录关联到主体？',
-      why: '没有个体级主键，数据再大也无法落到具体对象——可行性裁决会直接判为做不了。',
-      options: person
-        ? [
-            { value: 'id_card', label: '身份证号', hint: '最强关联键，通常需申请授权' },
-            { value: 'name', label: '姓名', hint: '重名率高，通常需与其他因子组合' },
-            { value: 'phone', label: '手机号', hint: '覆盖面取决于数据源' },
-          ]
-        : [
-            { value: 'uscc', label: '统一社会信用代码', hint: '企业唯一标识' },
-            { value: 'org_name', label: '企业名称', hint: '存在简称与变更问题' },
-          ],
-    });
-  }
 
   if (!draft.objective) {
     questions.push({
@@ -383,13 +441,17 @@ export function applyClarifyAnswers(
  *  用途可由策略缺省，但**必须留下来源标记**：事后被追问「谁定的用途」，答不上来就等于默认值黑箱。 */
 export function toIntentSpec(draft: IntentDraft, id: string, policy: IntentPolicy = FALLBACK_INTENT_POLICY): IntentSpec {
   const usage = draft.usage ?? policy.defaultUsage;
-  if (!draft.subjectKind || !draft.objective || !usage) {
+  // 粒度不再有「缺」这个状态：推得出来就用，推不出来落 other。它缺席过一回，
+  // 结果是拿一道无意义的选择题拦住整条链路。
+  const kind = draft.subjectKind ?? inferSubjectKind(draft.raw, draft.objective);
+  if (!draft.objective || !usage) {
     throw new Error('意图未澄清，不得转为 IntentSpec');
   }
   return {
     id,
     raw: draft.raw,
-    subject: { kind: draft.subjectKind, identityFactors: draft.identityFactors },
+    subject: { kind, identityFactors: draft.identityFactors },
+    subjectKindSource: draft.subjectKindSource ?? (draft.subjectKind ? 'model' : 'inferred'),
     objective: draft.objective,
     outputForm: draft.outputForm ?? inferOutputForm(draft),
     outputFormSource: draft.outputForm ? 'model' : 'inferred',
@@ -411,8 +473,10 @@ export function describeIntent(intent: IntentSpec): string {
   const usageNote =
     intent.usageSource === 'default' ? `（未指定，按策略 ${intent.usagePolicyId ?? 'unknown'} 取缺省）` : '';
   const formNote = intent.outputFormSource === 'inferred' ? '（系统推定）' : '';
+  // 粒度是推定来的就必须说：它决定合规边界，人看到「对象：地区（系统推定）」才知道可以纠正。
+  const kindNote = intent.subjectKindSource === 'inferred' ? '（系统推定）' : '';
   const factors = intent.subject.identityFactors.length ? `（标识：${intent.subject.identityFactors.join(' / ')}）` : '';
-  return `对象：${subject}${factors} ｜ 结论：${form}${formNote} ｜ 用途：${usage}${usageNote} ｜ 目标：${intent.objective}`;
+  return `对象：${subject}${kindNote}${factors} ｜ 结论：${form}${formNote} ｜ 用途：${usage}${usageNote} ｜ 目标：${intent.objective}`;
 }
 
 // ───────────────────────────── 段 3：算法规格校验 ─────────────────────────────

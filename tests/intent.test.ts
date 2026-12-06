@@ -10,7 +10,9 @@ import {
   BALANCED_INTENT_POLICY,
   describeIntent,
   emptyDraft,
+  inferIdentityFactors,
   inferObjective,
+  inferSubjectKind,
   normalizeAlgorithmSpec,
   normalizeIntentDraft,
   renderSpecForPrompt,
@@ -37,11 +39,9 @@ const draft = (patch: Partial<IntentDraft> = {}): IntentDraft => ({ ...emptyDraf
 const emptyAssessment = assessIntent(draft());
 const emptyFields = emptyAssessment.questions.map((q) => q.field);
 check('空草稿判定为未澄清', !emptyAssessment.complete);
-check(
-  '空草稿只问对象与目标',
-  emptyFields.length === 2 && emptyFields.includes('subjectKind') && emptyFields.includes('objective'),
-  emptyFields.join(','),
-);
+// 只剩一个问题：要回答什么。粒度与形态都是技术判断，由系统推断并回显——
+// 把它们做成选择题，等于让用户用系统的内部字段重述自己的需求。
+check('空草稿只问目标', emptyFields.length === 1 && emptyFields[0] === 'objective', emptyFields.join(','));
 check('形态与用途不占用提问', !emptyFields.includes('outputForm') && !emptyFields.includes('usage'), emptyFields.join(','));
 check('每个问题都给了「为什么要问」', emptyAssessment.questions.every((q) => q.why.trim().length > 10));
 
@@ -57,14 +57,35 @@ check('目标兜底 疑问词不宽到误伤陈述', inferObjective('我什么�
 
 const fruitDraft = normalizeIntentDraft({ subject: { kind: null } }, FRUIT);
 check('目标兜底 模型漏抽时从原话补', fruitDraft.objective === FRUIT, String(fruitDraft.objective));
+check('粒度推断 按原话落到地区', fruitDraft.subjectKind === 'region', String(fruitDraft.subjectKind));
 const fruitAssessment = assessIntent(fruitDraft);
 check(
   '目标兜底 不再白问一轮「要回答什么」',
   !fruitAssessment.questions.some((q) => q.field === 'objective'),
   fruitAssessment.questions.map((q) => q.field).join(','),
 );
-// 只管目标：对象粒度没给，该问还得问——兜底不能顺手替人把对象也定了。
-check('目标兜底 不越界替人定对象', fruitAssessment.questions.some((q) => q.field === 'subjectKind'));
+// 「选哪个小区」已经说了地区粒度，只是没说「我要按地区分析」这句元话。
+// 把缺少元话当成缺少意图，就会拿一道无意义的选择题拦住整条链路。
+check('水果店问题直接通过澄清', fruitAssessment.complete, fruitAssessment.questions.map((q) => q.field).join(','));
+
+// 粒度推断的三条不变量：指向个体时宁可判严、聚合线索落到地区、无线索落 other。
+check('粒度推断 个体线索（涉诉/身份证）', inferSubjectKind('查这个人的涉诉记录') === 'person');
+check('粒度推断 聚合线索（小区/片区）', inferSubjectKind('选哪个小区开店') === 'region');
+check('粒度推断 无线索落 other', inferSubjectKind('帮我把这个东西处理一下') === 'other');
+check('粒度推断 个体优先于聚合（往严判）', inferSubjectKind('这个城市里张三的涉诉情况') === 'person', String(inferSubjectKind('这个城市里张三的涉诉情况')));
+// 反向校验：聚合语境里的「手机号/个人征信」不该被判成个体核查，否则正常的数据统计全被误伤。
+check('粒度推断 不把聚合统计误判为个体', inferSubjectKind('统计各城市手机号覆盖率与个人征信查询次数') === 'region', String(inferSubjectKind('统计各城市手机号覆盖率与个人征信查询次数')));
+
+// 合规判定取更严的一侧：模型判地区、原话有单体线索时不能放过。这条是 §1.4 的后门测试。
+const sneaky = assessIntent(
+  draft({
+    raw: '这个城市里张三的涉诉情况',
+    subjectKind: 'region',
+    objective: '这个城市里张三的涉诉情况',
+    usage: 'external-attestation',
+  }),
+);
+check('模型判地区也挡不住个体线索', sneaky.rejection !== null, JSON.stringify(sneaky.rejection));
 
 // 默认用途取最严口径。这条有代价也要认：未指定用途 + 个人对象 = 直接拒，
 // 系统不能因为「没人说明用途」就默认放行个人核查。
@@ -137,9 +158,11 @@ const rejected = assessIntent(draft({ subjectKind: 'person', usage: 'external-at
 check('对外出证 + 个人触发拒绝', rejected.rejection !== null, JSON.stringify(rejected.rejection));
 check('拒绝时不继续提问（问也解决不了）', rejected.questions.length === 0);
 
-// 个体对象必须有身份因子，否则数据无法关联到人。
+// 身份因子不再是必答项。它不参与任何判定（可行性裁决不读它），只决定规格里
+// 「需要哪个键才能落到个体」那句话——为它拦一轮，代价是所有人都多付一次点击。
 const personNoKey = assessIntent(draft({ subjectKind: 'person', objective: 'x', outputForm: 'verdict', usage: 'internal-decision' }));
-check('个人对象缺身份因子要问', personNoKey.questions.some((q) => q.field === 'identityFactors'));
+check('个人对象缺身份因子也不再拦人', personNoKey.complete, personNoKey.questions.map((q) => q.field).join(','));
+check('身份因子可从原话补', inferIdentityFactors('按身份证筛出高风险个体').includes('id_card'));
 const regionNoKey = assessIntent(draft({ subjectKind: 'region', objective: 'x', outputForm: 'ranking', usage: 'internal-decision' }));
 check('地区对象不要求身份因子', regionNoKey.complete, regionNoKey.questions.map((q) => q.field).join(','));
 
@@ -201,13 +224,13 @@ void (async () => {
   check('mock 抽取不填用途（用途只走默认最严口径）', cityExtract.draft.usage === null);
 
   const vague = await extractIntent('帮我把这个东西处理一下');
-  check('含糊问题不猜对象', vague.draft.subjectKind === null);
+  check('含糊问题不编一个具体主体', vague.draft.subjectKind === 'other', String(vague.draft.subjectKind));
   check('含糊问题不猜形态', vague.draft.outputForm === null);
 
   // 夹具路径与真实路径共用同一条兜底：否则同一条需求在两种模式下会问不同的问题。
   const mockFruit = await extractIntent(FRUIT, { provider: 'mock' });
   check('目标兜底 夹具模式同样补齐', mockFruit.draft.objective === FRUIT, String(mockFruit.draft.objective));
-  check('目标兜底 夹具模式仍不猜对象', mockFruit.draft.subjectKind === null);
+  check('夹具模式同样推断粒度', mockFruit.draft.subjectKind === 'region', String(mockFruit.draft.subjectKind));
 
   const intent = toIntentSpec(
     draft({ subjectKind: 'region', objective: '哪个地方外贸生意好做', outputForm: 'ranking', usage: 'internal-decision' }),
