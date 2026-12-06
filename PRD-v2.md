@@ -573,17 +573,19 @@ v1.0 用"黑客松评分维度"作为验证口径，v2.0 改为两层验证，�
   - 注册默认 `draft`——"制品已生成"与"已对外提供服务"在审计上是两个事件，上线须显式 promote
   - 配额默认 60 req/min、并发 4
   - `attestation.mode` 如实标注：当前仅 `none`（无证明），M3 目标 `hardware`
-- **当前实现**：表结构与 `registerService` 已就绪并被测试覆盖；**尚无 `/fn/*` 调用入口，`status` 恒为 `draft`，promote 未接入界面**
+- **当前实现**：表结构与 `registerService` 已就绪；`promoteService` + `pnpm promote` 完成上线动作，`status` 可为 `active`；调用入口为域 1 的 `POST /api/fn/{name}`（信封经城门验签后摆渡）。**仍缺**：`attestation` 恒为 `none`；`quota` 字段已定义但未做限流执行；无 retire 流程。
 
-#### FR-607 参数化调用与调用审计 `○`
+#### FR-607 参数化调用与调用审计 `◐`
 
 - **优先级**：P0（M2）
 - **描述**：函数必须能按参数被调用，且每次调用留痕
 - **验收标准**：
-  - 执行入口支持入参：`runTask(code, params)`，参数经 JSON 注入并以只读对象形式对函数可见（当前 `runTask(code)` 无入参，函数只能是零参数固定查询——这是"函数即服务"的硬断点）
+  - 执行入口支持入参：`runTask(code, params)`，参数以只读对象对函数可见
   - 参数按 `AlgorithmSpec.inputs` 校验类型与必填，校验失败返回可读错误，不进入沙箱
   - 每次调用写入 invocation 记录：`serviceId`、`codeHash`、入参摘要（脱敏/哈希后）、返回行数、耗时、是否被拦截、错误码
   - 审计记录可按键值追溯，但**不存原始入参明文**（入参可能含个体标识）
+- **当前实现**：`runTask(code, params)` 已支持，入参经能力模块 `params` 注入（宿主无法回调 sandbox 内的函数，注入是唯一不经反向调用的通路）；`invocations` 表按上述字段落库，入参只存 `sha256(规范 JSON)` 摘要，键序无关。
+- **仍缺**：① 参数类型/必填校验尚未按 `inputs` 执行，当前只校验 JSON 形态与体积；② **调用不存在的函数不留痕**——解析失败发生在拿到 serviceId 之前，而 `invocations.service_id` 非空，探测行为目前只在斥候日志里可见；③ 审计只能查库，无查询接口。
 
 ---
 
@@ -597,21 +599,23 @@ v1.0 用"黑客松评分维度"作为验证口径，v2.0 改为两层验证，�
   - 详情页展示 manifest、caveats、算法规格（若有）与准入清单
   - 支持按名称/版本检索
 
-#### FR-702 服务上下线 `○`
+#### FR-702 服务上下线 `◐`
 
 - **优先级**：P1（M2）
 - **验收标准**：
   - draft → active 需显式操作并二次确认；active → retired 后端点立即拒绝新请求
   - 上下线事件写入审计，记录操作时间与关联 codeHash
   - 同一函数多版本可并存，但同一端点同时只有一个 active 版本
+- **当前实现**：`promoteService` + `pnpm promote <name> <version>` 完成上线；不带参数运行即列出制品与服务状态。**仍缺**：界面操作与二次确认、`retired` 流程、上下线事件未单独入审计表（只有 `services.status` 的当前值，没有变更历史）。
 
-#### FR-703 调用方契约 `○`
+#### FR-703 调用方契约 `◐`
 
 - **优先级**：P1（M2）
 - **验收标准**：
   - 每个 active 服务可导出接口说明：端点、入参、输出 schema、caveats、codeHash、证明模式
   - 调用方可凭 codeHash 校验"跑的是不是注册过的那份代码"
   - 契约中必须携带边界声明，不得只给 happy path
+- **当前实现**：调用端点 `POST /api/fn/{name}` 接受 `{ version?, params }`，返回 `{ taskId }`，结果经 `/api/result/{taskId}` 取回；拒绝未上线服务（`FUNCTION_NOT_LIVE`）与未注册函数（`FUNCTION_NOT_FOUND`）。**仍缺**：契约文档导出（入参/输出 schema 未渲染成对外说明书）、响应里未回传 `codeHash` 供调用方核对。
 
 ---
 
@@ -660,7 +664,7 @@ v1.0 用"黑客松评分维度"作为验证口径，v2.0 改为两层验证，�
 | 3 | 1min | 准入与注册 | 提交制品 | 十道闸逐条亮起；一条故意含 `Date.now()` 的制品在确定性闸被拦下 |
 | 4 | 0.5min | 对外调用 | 用参数调用 active 服务 | 返回结果 + codeHash；调用审计里多一条记录 |
 
-> **当前可演示的部分**：第 3 段（准入 + 注册）已可端到端演示——真实生成的 66 行代码通过全部十闸，注册为 `import-analysis@1.0.0`。第 1、2、4 段待 M2 补齐，演示时须如实说明，不得用第 3 段的效果代替整条链路。
+> **当前可演示的部分**：第 3 段（准入 + 注册）与第 4 段（对外调用）已端到端连通——`region-catalog-rank@1.0.0` 过十闸注册、`pnpm promote` 上线、`POST /api/fn/region-catalog-rank {"params":{"topN":3}}` 拿到 3 行结果，审计表多一条带 `codeHash` 与入参摘要的记录；签名后改参会被城门以 `GATE_SIGNATURE_INVALID` 拦下。第 1、2 段（意图澄清、算法规格）待 M2 补齐，演示时须如实说明。
 
 ### 6.3 演示话术要点
 
