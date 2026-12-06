@@ -6,7 +6,7 @@
  *  （≤15s，限额均取自 shared LIMITS）；状态面板的域推进按时间推断（协议无逐域进度
  *  通道，gate 阶段时长 ≈ 签名配对等待 + 摆渡延迟，见 GATE_PHASE_MS）。 */
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { Alert, Button, Input, Typography } from 'antd';
+import { Alert, Button, Drawer, Empty, Input, Spin, Tag, Typography } from 'antd';
 import Link from 'next/link';
 import { loadLlmOverride } from '@/lib/llm-config';
 import { DOMAIN_LABELS, LIMITS, type TaskOutcome } from '@barbican/shared';
@@ -17,6 +17,56 @@ import { ResultView } from './components/ResultView';
 
 const { TextArea } = Input;
 const { Title, Text } = Typography;
+
+/** 会话（服务端 data/sessions.db）：一次「新建对话」= 一条会话，会话内有若干轮问答。
+ *  列表只带统计（轮次/状态/时间），详情才有每轮代码与结果。
+ *  前端本地定义形状，不复用 lib/session-store（该模块依赖原生数据库驱动，不能进客户端包）。 */
+type RecordStatus = 'pending' | 'done' | 'failed';
+
+interface ConversationSummary {
+  id: string;
+  title: string;
+  turnCount: number;
+  failedCount: number;
+  pendingCount: number;
+  lastStatus: RecordStatus | null;
+  updatedAt: string;
+}
+
+interface ConversationTurn {
+  taskId: string;
+  question: string;
+  codeSource: 'llm' | 'mock' | 'edited';
+  status: RecordStatus;
+  rowCount: number | null;
+  errorDomain: string | null;
+  errorCode: string | null;
+  createdAt: string;
+  durationMs: number | null;
+  code: string;
+  outcome: TaskOutcome | null;
+}
+
+interface ConversationDetail {
+  id: string;
+  title: string;
+  createdAt: string;
+  records: ConversationTurn[];
+}
+
+const STATUS_LABELS: Record<RecordStatus, { text: string; color: string }> = {
+  done: { text: '已完成', color: 'success' },
+  failed: { text: '被拦截', color: 'error' },
+  pending: { text: '未完成', color: 'default' },
+};
+
+/** ISO → 本地 MM-DD HH:mm，历史列表里按时间扫读更顺。 */
+function formatTime(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
 
 interface ChatItem {
   key: number;
@@ -43,10 +93,89 @@ export default function Home() {
   const keyRef = useRef(1);
   const [uiConfigured, setUiConfigured] = useState(false); // 设置页是否已存 UI 配置；挂载后读取，避免 hydration 不一致
   const [codeView, setCodeView] = useState<CodePanelView>({ state: 'empty' }); // 中间代码编辑器数据源
+  const [running, setRunning] = useState(false); // 编辑后重跑中（与 busy 分开：不阻塞右侧输入）
+  const [historyOpen, setHistoryOpen] = useState(false); // 会话抽屉（左侧「历史对话」入口）
+  const [conversations, setConversations] = useState<ConversationSummary[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  // 当前会话：null 表示「还没落地的新对话」——只有首次提问成功后才在库里建会话，避免留空会话。
+  const [conversationId, setConversationId] = useState<string | null>(null);
+  const [conversationTitle, setConversationTitle] = useState<string | null>(null);
 
   useEffect(() => {
     setUiConfigured(loadLlmOverride() !== null);
   }, []);
+
+  /** 拉取会话列表（打开抽屉时刷新一次，确保刚跑完的轮次在内）。 */
+  const openHistory = async (): Promise<void> => {
+    setHistoryOpen(true);
+    setHistoryLoading(true);
+    try {
+      const res = await fetch('/api/conversations?limit=50');
+      const data = (await res.json()) as { ok: boolean; conversations?: ConversationSummary[] };
+      setConversations(data.conversations ?? []);
+    } catch {
+      setConversations([]);
+    } finally {
+      setHistoryLoading(false);
+    }
+  };
+
+  /** 新建对话：清空右侧对话流、中间栏代码与状态面板，并断开当前会话归属。
+   *  不写库——会话在首次提问成功时才创建，所以连点几次也不会留下空记录。 */
+  const newConversation = (): void => {
+    cancelRef.current += 1; // 中断进行中的轮询，避免旧任务结果落进新对话
+    setBusy(false);
+    setRunning(false);
+    setItems([]);
+    setInput('');
+    setCodeView({ state: 'empty' });
+    setPhase({ state: 'idle' });
+    setConversationId(null);
+    setConversationTitle(null);
+    setHistoryOpen(false);
+  };
+
+  /** 打开某条会话：按时间正序把每轮问答铺回对话流，代码栏停在最后一轮，可继续编辑重跑。 */
+  const loadConversation = async (id: string): Promise<void> => {
+    try {
+      const res = await fetch(`/api/conversations/${id}`);
+      const data = (await res.json()) as { ok: boolean; conversation?: ConversationDetail };
+      if (!data.ok || !data.conversation) return;
+      const conv = data.conversation;
+      cancelRef.current += 1; // 中断进行中的轮询，避免旧任务结果覆盖回放内容
+      setBusy(false);
+      setRunning(false);
+      setInput('');
+      const next: ChatItem[] = [];
+      for (const r of conv.records) {
+        next.push({ key: keyRef.current++, role: 'user', text: r.question });
+        next.push({
+          key: keyRef.current++,
+          role: 'system',
+          outcome: r.outcome ?? undefined,
+          text: r.outcome ? undefined : '（该轮未取到执行结果，可能已超时）',
+          timedOut: !r.outcome,
+        });
+      }
+      setItems(next);
+      setConversationId(conv.id);
+      setConversationTitle(conv.title);
+      const last = conv.records[conv.records.length - 1];
+      setCodeView(last ? { state: 'success', code: last.code, taskId: last.taskId } : { state: 'empty' });
+      setPhase(
+        !last
+          ? { state: 'idle' }
+          : !last.outcome
+            ? { state: 'timeout' }
+            : last.outcome.ok
+              ? { state: 'done' }
+              : { state: 'blocked', domain: last.outcome.domain ?? 'barbican' },
+      );
+      setHistoryOpen(false);
+    } catch {
+      /* 网络异常：保持抽屉打开，用户可重试 */
+    }
+  };
 
   const pushItem = (item: Omit<ChatItem, 'key'>): number => {
     const key = keyRef.current++;
@@ -107,10 +236,15 @@ export default function Home() {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         // llm = UI 运行时 override（事件时读取 localStorage，无 hydration 问题；未配置时省略字段）。
-        body: JSON.stringify({ question, llm: loadLlmOverride() ?? undefined }),
+        // conversationId = 当前会话；未落地的新对话不带该字段，由服务端建会话后回传 id。
+        body: JSON.stringify({ question, llm: loadLlmOverride() ?? undefined, conversationId: conversationId ?? undefined }),
       });
-      const data = (await res.json()) as PipelineResult;
+      const data = (await res.json()) as PipelineResult & { conversationId?: string };
       if (data.ok) {
+        if (data.conversationId) {
+          setConversationId(data.conversationId);
+          setConversationTitle((prev) => prev ?? question);
+        }
         setCodeView({ state: 'success', code: data.code, taskId: data.taskId });
         patchItem(sysKey, { text: undefined }); // 撤下占位文案，等待轮询结果
         setPhase({ state: 'gate' });
@@ -134,6 +268,51 @@ export default function Home() {
       setPhase({ state: 'blocked', domain: 'scout' });
     } finally {
       setBusy(false);
+    }
+  };
+
+  /** 运行用户编辑后的代码（FR-402 编辑扩展）：与 submit 共用签名投递与轮询，区别是不经 LLM 生成。
+   *  审查拦截时保留用户改动（data.code），不把编辑器内容回退掉。 */
+  const runEdited = async (code: string): Promise<void> => {
+    if (running) return;
+    cancelRef.current += 1;
+    setRunning(true);
+    setCodeView({ state: 'pending', code }); // 保留代码：重跑期间仍可继续编辑
+    const sysKey = pushItem({ role: 'system', text: '' });
+    setPhase({ state: 'submitting' });
+    // 带上本轮问题，历史记录才能追溯"这次改动是为哪个问题做的"
+    const lastQuestion = [...items].reverse().find((it) => it.role === 'user')?.text ?? '';
+    try {
+      const res = await fetch('/api/run', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ code, question: lastQuestion, conversationId: conversationId ?? undefined }),
+      });
+      const data = (await res.json()) as PipelineResult & { conversationId?: string };
+      if (data.ok) {
+        if (data.conversationId) setConversationId(data.conversationId);
+        setCodeView({ state: 'success', code: data.code, taskId: data.taskId });
+        patchItem(sysKey, { text: undefined });
+        setPhase({ state: 'gate' });
+        void pollLoop(data.taskId, sysKey);
+        return;
+      }
+      if (data.stage === 'ast') {
+        setCodeView({ state: 'blocked', code: data.code ?? code, reason: data.reason });
+        patchItem(sysKey, { text: undefined, reviewFailed: true, reviewReason: data.reason });
+        setPhase({ state: 'blocked', domain: 'scout' });
+        return;
+      }
+      setCodeView({ state: 'error', reason: `运行失败（${data.stage}）：${data.reason}` });
+      patchItem(sysKey, { text: `运行失败（${data.stage}）：${data.reason}`, error: true });
+      setPhase({ state: 'blocked', domain: 'scout' });
+    } catch (err) {
+      const reason = `运行失败：${err instanceof Error ? err.message : String(err)}`;
+      setCodeView({ state: 'error', reason });
+      patchItem(sysKey, { text: reason, error: true });
+      setPhase({ state: 'blocked', domain: 'scout' });
+    } finally {
+      setRunning(false);
     }
   };
 
@@ -180,20 +359,32 @@ export default function Home() {
               marginTop: 10,
               paddingTop: 8,
               borderTop: '1px solid var(--border-soft)',
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'center',
-              gap: 8,
             }}
           >
-            <Link href="/settings">
-              <Button type="text" size="small" style={{ padding: '0 4px', fontSize: 12, height: 'auto' }}>
-                模型设置
-              </Button>
-            </Link>
-            <Text type={uiConfigured ? 'success' : 'secondary'} style={{ fontSize: 12 }}>
-              {uiConfigured ? 'UI 配置生效中' : '跟随服务端默认'}
-            </Text>
+            {/* 新建对话：清空对话流与代码栏，下一次提问会开一条新会话（不写空会话） */}
+            <Button type="primary" block onClick={newConversation} style={{ marginBottom: 8 }}>
+              ＋ 新建对话
+            </Button>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+                <Link href="/settings">
+                  <Button type="text" size="small" style={{ padding: '0 4px', fontSize: 12, height: 'auto' }}>
+                    模型设置
+                  </Button>
+                </Link>
+                <Button
+                  type="text"
+                  size="small"
+                  style={{ padding: '0 4px', fontSize: 12, height: 'auto' }}
+                  onClick={() => void openHistory()}
+                >
+                  历史对话
+                </Button>
+              </div>
+              <Text type={uiConfigured ? 'success' : 'secondary'} style={{ fontSize: 12 }}>
+                {uiConfigured ? 'UI 配置生效中' : '跟随服务端默认'}
+              </Text>
+            </div>
           </div>
         </div>
         <StatusPanel phase={phase} />
@@ -211,7 +402,7 @@ export default function Home() {
           overflow: 'hidden',
         }}
       >
-        <CodePanel view={codeView} />
+        <CodePanel view={codeView} onRun={(c) => void runEdited(c)} running={running} />
       </div>
       {/* 右：对话流 + 输入区（FR-101） */}
       <div
@@ -226,9 +417,27 @@ export default function Home() {
           overflow: 'hidden',
         }}
       >
+        {/* 会话头：当前对话标题（首问摘要）+ 轮次数，让「新建对话」看得出边界 */}
+        <div
+          style={{
+            padding: '10px 16px',
+            borderBottom: '1px solid var(--border-soft)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8,
+          }}
+        >
+          <Text strong ellipsis style={{ fontSize: 13, minWidth: 0 }}>
+            {conversationTitle ?? '新对话'}
+          </Text>
+          <Text type="secondary" style={{ fontSize: 12, flexShrink: 0 }}>
+            {items.filter((it) => it.role === 'user').length} 轮
+          </Text>
+        </div>
         <div style={{ flex: 1, overflowY: 'auto', padding: 16, minHeight: 0 }}>
           {items.length === 0 && (
-            <Text type="secondary">试着问：统计各城市用户数量分布</Text>
+            <Text type="secondary">新对话已就绪 · 试着问：统计各城市用户数量分布</Text>
           )}
           {items.map((it) => (
             <div
@@ -282,6 +491,70 @@ export default function Home() {
           </div>
         </div>
       </div>
+      {/* 历史对话抽屉：按会话列出（标题 / 轮次 / 状态 / 时间），点任一条整段回放，可继续编辑重跑 */}
+      <Drawer
+        title="历史对话"
+        open={historyOpen}
+        onClose={() => setHistoryOpen(false)}
+        width={400}
+        styles={{ body: { padding: 12 } }}
+      >
+        {historyLoading ? (
+          <div style={{ textAlign: 'center', padding: 32 }}>
+            <Spin />
+          </div>
+        ) : conversations.length === 0 ? (
+          <Empty description="暂无对话（提问成功后自动建会话）" />
+        ) : (
+          conversations.map((conv) => {
+            const current = conv.id === conversationId;
+            return (
+              <div
+                key={conv.id}
+                onClick={() => void loadConversation(conv.id)}
+                style={{
+                  border: `1px solid ${current ? '#1677ff' : 'var(--border-soft)'}`,
+                  borderRadius: 8,
+                  padding: '10px 12px',
+                  marginBottom: 8,
+                  cursor: 'pointer',
+                  background: 'var(--bg-card)',
+                }}
+              >
+                <div style={{ fontSize: 13, marginBottom: 6, wordBreak: 'break-word' }}>
+                  {conv.title}
+                  {current && (
+                    <Tag color="processing" style={{ marginLeft: 6 }}>
+                      当前
+                    </Tag>
+                  )}
+                </div>
+                <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <Tag style={{ margin: 0 }}>{conv.turnCount} 轮</Tag>
+                  {conv.failedCount > 0 && (
+                    <Tag color="error" style={{ margin: 0 }}>
+                      {conv.failedCount} 次被拦截
+                    </Tag>
+                  )}
+                  {conv.pendingCount > 0 && (
+                    <Tag color="warning" style={{ margin: 0 }}>
+                      {conv.pendingCount} 轮未完成
+                    </Tag>
+                  )}
+                  {conv.lastStatus && (
+                    <Tag color={STATUS_LABELS[conv.lastStatus].color} style={{ margin: 0 }}>
+                      末轮{STATUS_LABELS[conv.lastStatus].text}
+                    </Tag>
+                  )}
+                  <Text type="secondary" style={{ fontSize: 12 }}>
+                    {formatTime(conv.updatedAt)}
+                  </Text>
+                </div>
+              </div>
+            );
+          })
+        )}
+      </Drawer>
     </div>
   );
 }

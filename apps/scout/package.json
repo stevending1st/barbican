@@ -12,6 +12,7 @@
     "@ant-design/v5-patch-for-react-19": "^1.0.3",
     "@barbican/shared": "workspace:*",
     "antd": "^5.29.3",
+    "better-sqlite3": "^13.2.0",
     "echarts": "^5.6.0",
     "next": "^15",
     "react": "^19",
@@ -19,6 +20,7 @@
     "typescript": "^5.5.4"
   },
   "devDependencies": {
+    "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^22",
     "@types/react": "^19",
     "@types/react-dom": "^19"

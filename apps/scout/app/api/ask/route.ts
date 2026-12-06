@@ -5,6 +5,8 @@
  *  可选 llm 字段 = UI 运行时模型 override（见 lib/llm-config.ts）：免重启即生效；
  *  空串字段视为未设置（回落服务端 env）；本层只做边界校验，绝不记录密钥值。 */
 import { runPipeline } from '@/lib/pipeline';
+import { resolveLlm } from '@/lib/llm';
+import { ensureConversation, isConversationId, recordAsk } from '@/lib/session-store';
 import type { LlmOverride } from '@/lib/llm-config';
 
 /** 解析单字段：undefined→未设置；非字符串→非法；trim 后空串→视为未设置。 */
@@ -46,15 +48,37 @@ export async function POST(req: Request): Promise<Response> {
   } catch {
     return Response.json({ ok: false, stage: 'request', reason: '请求体须为 JSON' }, { status: 400 });
   }
-  const parsedBody = body as { question?: unknown; llm?: unknown } | null;
+  const parsedBody = body as { question?: unknown; llm?: unknown; conversationId?: unknown } | null;
   const question = parsedBody?.question;
   if (typeof question !== 'string') {
     return Response.json({ ok: false, stage: 'request', reason: 'question 须为字符串' }, { status: 400 });
   }
+  // 可选 conversationId：带上就是续写既有会话，不带则开新会话（标题取本次问题）。
+  // 严格校验形态：它会进 SQL 参数与 URL，不接受任意字符串。
+  const rawConversationId = parsedBody?.conversationId;
+  if (rawConversationId !== undefined && rawConversationId !== null && typeof rawConversationId !== 'string') {
+    return Response.json({ ok: false, stage: 'request', reason: 'conversationId 须为字符串' }, { status: 400 });
+  }
+  const conversationId = isConversationId(rawConversationId) ? rawConversationId : null;
   const llmParsed = parseLlmOverride(parsedBody?.llm);
   if (!llmParsed.ok) {
     return Response.json({ ok: false, stage: 'request', reason: llmParsed.reason }, { status: 400 });
   }
   const result = await runPipeline(question, llmParsed.override);
-  return Response.json(result);
+  // 会话留痕：只记投递成功的轮次（被拦截/生成失败没有 taskId，无法与结果关联）。
+  // 记录失败不影响响应——留痕是旁路，不是主链路。
+  let activeConversationId: string | null = null;
+  if (result.ok) {
+    const provider = resolveLlm(llmParsed.override).provider;
+    activeConversationId = ensureConversation(question.trim(), conversationId);
+    recordAsk({
+      taskId: result.taskId,
+      question: question.trim(),
+      code: result.code,
+      source: provider === 'mock' ? 'mock' : 'llm',
+      conversationId: activeConversationId,
+    });
+  }
+  // conversationId 回传前端：前端据此续写同一会话，不必自己生成 id。
+  return Response.json(activeConversationId ? { ...result, conversationId: activeConversationId } : result);
 }
