@@ -22,6 +22,7 @@ PRD §6 八分钟演示脚本的操作映射。话术要点见 PRD 6.3；本文�
 | 右 · 内网瓮城 | `pnpm dev:barbican` | 沙箱执行 / 超时熔断 / 出口脱敏日志 |
 
 - `LLM_PROVIDER` 缺省即 `mock`（关键词夹具，无 API key 可独立演示）；真实 LLM 用 `LLM_PROVIDER=openai` + `LLM_API_KEY` + `LLM_MODEL`（+ 可选 `LLM_BASE_URL`，OpenAI 兼容端点——换 provider 零改码）。
+- 也可**运行时在网页 UI 切换**（免重启）：主页「⚙ 设置」→ 设置页填 provider / model / base URL / API key → 保存后回主页提问即生效。配置存于浏览器 localStorage、随每次提问发送；留空字段回落服务端 env；左屏终端日志打印「本次生成配置：provider=…（来源 UI 设置/环境变量/默认）」。API key 仅随请求发送、服务端不记录——但会明文存于本机浏览器，仅适用于本地演示。
 - dev 命令为 tsx watch / next dev（源码级，便于彩排排障）；更稳的生产模式（先 `pnpm build`）：
   - gate：`GATE_PUBLIC_KEY_PATH=keys/gate-public.pem node apps/gate/dist/index.js`
   - barbican：`node apps/barbican/dist/index.js`
@@ -59,6 +60,7 @@ node scripts/inject-task.mjs <代码文件> [--task-id <uuid>] [--key <私钥路
 | 瓮城报 `数据库不存在` | 先 `pnpm seed-demo` |
 | UI 轮询超时（15s） | 看中间/右侧终端是否有摆渡与执行日志；注入路径的任务本就不走 UI |
 | `LLM 生成失败`（stage: llm） | mock 模式不应出现；真实模式检查 LLM_API_KEY / LLM_MODEL / LLM_BASE_URL |
+| UI 设置页切 openai 后报 `真实模式须配置 LLM_API_KEY 与 LLM_MODEL` | 设置页与服务端 env 均未给到 key/model；在设置页补填或启动命令带 env（左屏日志「本次生成配置」可见来源） |
 | 端口冲突 | next dev 自动顺延端口；生产模式用 `next start -p <端口>` 显式指定 |
 
 ## 演示后清理
