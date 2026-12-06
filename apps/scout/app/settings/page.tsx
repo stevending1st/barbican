@@ -25,6 +25,14 @@ const THEME_OPTIONS: { label: string; value: ThemeMode }[] = [
   { label: '暗色', value: 'dark' },
 ];
 
+/** DeepSeek 快速预设（官方现行端点与模型名，2026-12 核实）：base_url 官方文档不带 /v1；
+ *  deepseek-flash 为现行默认模型、deepseek-v4-pro 为旗舰；旧别名 deepseek-chat/deepseek-reasoner 已弃用，不采用。 */
+const DEEPSEEK_PRESET = {
+  provider: 'openai' as const,
+  model: 'deepseek-flash',
+  baseUrl: 'https://api.deepseek.com',
+};
+
 export default function SettingsPage() {
   const [provider, setProvider] = useState(''); // '' = 跟随服务端默认（不下发该字段）
   const [model, setModel] = useState('');
@@ -64,6 +72,13 @@ export default function SettingsPage() {
     setSaved(false);
   };
 
+  const applyDeepSeekPreset = (): void => {
+    setProvider(DEEPSEEK_PRESET.provider);
+    setModel(DEEPSEEK_PRESET.model);
+    setBaseUrl(DEEPSEEK_PRESET.baseUrl);
+    setSaved(false); // 预设仅填充：仍需填 API key 并点保存
+  };
+
   return (
     <div style={{ padding: 16, minHeight: '100vh', boxSizing: 'border-box', background: 'var(--bg-page)' }}>
       <div style={{ maxWidth: 640, margin: '0 auto' }}>
@@ -81,6 +96,14 @@ export default function SettingsPage() {
           }
           size="small"
         >
+          {/* 快速预设不依赖 localStorage，挂载前即可渲染（SSR 可见）；点击仅填充，API key 仍须手输 */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 14 }}>
+            <Text strong>快速预设</Text>
+            <Button size="small" onClick={applyDeepSeekPreset}>DeepSeek</Button>
+            <Text type="secondary" style={{ fontSize: 12 }}>
+              一键填充 DeepSeek 端点（openai · deepseek-flash），API key 仍须手输；旗舰模型改填 deepseek-v4-pro
+            </Text>
+          </div>
           {!loaded ? (
             <Text type="secondary">加载配置…</Text>
           ) : (
