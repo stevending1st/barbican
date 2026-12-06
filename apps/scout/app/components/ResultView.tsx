@@ -265,6 +265,38 @@ function SuccessView({ success }: { success: TaskSuccess }) {
   );
 }
 
-export function ResultView({ outcome }: { outcome: TaskOutcome }) {
-  return outcome.ok ? <SuccessView success={outcome} /> : <FailureAlert failure={outcome} />;
+/** 边界声明（FR-603）：随结果返回，不折叠、不省略。
+ *  它回答的是「这些数字不能用来做什么」——漏检范围与不可及范围是责任边界的一部分，
+ *  放在结果下方而不是藏进设置页，是因为看结果的人才是要被提醒的人。 */
+function CaveatsFooter({ caveats }: { caveats: string[] }) {
+  if (caveats.length === 0) return null;
+  return (
+    <div
+      style={{
+        marginTop: 12,
+        paddingTop: 8,
+        borderTop: '1px dashed var(--border-soft, #e8e8e8)',
+        fontSize: 12,
+        color: 'var(--text-secondary, #8c8c8c)',
+      }}
+    >
+      <div style={{ marginBottom: 4 }}>边界声明</div>
+      <ul style={{ margin: 0, paddingLeft: 18 }}>
+        {caveats.map((c) => (
+          <li key={c} style={{ marginBottom: 2 }}>
+            {c}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+export function ResultView({ outcome, caveats }: { outcome: TaskOutcome; caveats?: string[] }) {
+  return (
+    <>
+      {outcome.ok ? <SuccessView success={outcome} /> : <FailureAlert failure={outcome} />}
+      <CaveatsFooter caveats={caveats ?? []} />
+    </>
+  );
 }

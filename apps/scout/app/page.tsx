@@ -9,11 +9,12 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Alert, Button, Drawer, Empty, Input, Spin, Tag, Typography } from 'antd';
 import Link from 'next/link';
 import { loadLlmOverride } from '@/lib/llm-config';
-import { DOMAIN_LABELS, LIMITS, type TaskOutcome } from '@barbican/shared';
+import { DOMAIN_LABELS, LIMITS, type ClarifyAnswer, type ClarifyQuestion, type IntentDraft, type TaskOutcome } from '@barbican/shared';
 import type { PipelineResult } from '@/lib/pipeline'; // type-only：不进客户端 bundle
 import { StatusPanel, type TaskPhase } from './components/StatusPanel';
 import { CodePanel, type CodePanelView } from './components/CodePanel';
 import { ResultView } from './components/ResultView';
+import { ClarifyCard } from './components/ClarifyCard';
 
 const { TextArea } = Input;
 const { Title, Text } = Typography;
@@ -45,6 +46,8 @@ interface ConversationTurn {
   durationMs: number | null;
   code: string;
   outcome: TaskOutcome | null;
+  /** 该轮生效的算法规格（回放时用它的 caveats 还原边界声明）。 */
+  spec?: { caveats?: string[] } | null;
 }
 
 interface ConversationDetail {
@@ -77,6 +80,14 @@ interface ChatItem {
   reviewReason?: string;
   outcome?: TaskOutcome;
   timedOut?: boolean;
+  /** FR-601：待澄清问题。有它时渲染问答卡——这是流程的一段，不是错误。 */
+  clarify?: { draft: IntentDraft; questions: ClarifyQuestion[] };
+  /** 命中 §1.4 能力边界：继续提问解决不了。 */
+  compliance?: { reason: string; rule: string };
+  /** FR-603：随结果返回的边界声明。 */
+  caveats?: string[];
+  /** 该轮对应的原始问题（澄清卡提交时要用，此时输入框已被清空）。 */
+  question?: string;
 }
 
 /** gate 阶段时长估计：签名配对等待（≤500ms）+ 摆渡延迟（800ms）+ 余量。 */
@@ -100,6 +111,8 @@ export default function Home() {
   // 当前会话：null 表示「还没落地的新对话」——只有首次提问成功后才在库里建会话，避免留空会话。
   const [conversationId, setConversationId] = useState<string | null>(null);
   const [conversationTitle, setConversationTitle] = useState<string | null>(null);
+  // 澄清回答累计（FR-601）：只存人点过的答案，且随「新建对话 / 换问题」清空。
+  const [pendingAnswers, setPendingAnswers] = useState<ClarifyAnswer[]>([]);
 
   useEffect(() => {
     setUiConfigured(loadLlmOverride() !== null);
@@ -132,6 +145,7 @@ export default function Home() {
     setPhase({ state: 'idle' });
     setConversationId(null);
     setConversationTitle(null);
+    setPendingAnswers([]);
     setHistoryOpen(false);
   };
 
@@ -153,6 +167,7 @@ export default function Home() {
           key: keyRef.current++,
           role: 'system',
           outcome: r.outcome ?? undefined,
+          caveats: r.spec?.caveats ?? [],
           text: r.outcome ? undefined : '（该轮未取到执行结果，可能已超时）',
           timedOut: !r.outcome,
         });
@@ -160,6 +175,7 @@ export default function Home() {
       setItems(next);
       setConversationId(conv.id);
       setConversationTitle(conv.title);
+      setPendingAnswers([]); // 回放是只读的：不带入任何未提交的澄清答案
       const last = conv.records[conv.records.length - 1];
       setCodeView(last ? { state: 'success', code: last.code, taskId: last.taskId } : { state: 'empty' });
       setPhase(
@@ -197,9 +213,10 @@ export default function Home() {
         const res = await fetch(`/api/result/${taskId}`);
         if (myCancel !== cancelRef.current) return;
         if (!res.ok) continue; // 瞬时异常，继续轮询至截止
-        const data = (await res.json()) as { found: boolean; outcome?: TaskOutcome };
+        const data = (await res.json()) as { found: boolean; outcome?: TaskOutcome; caveats?: string[] };
         if (data.found && data.outcome) {
-          patchItem(itemKey, { outcome: data.outcome });
+          // caveats 与结果同路返回（FR-603）：边界声明不能等到用户去翻历史才有。
+          patchItem(itemKey, { outcome: data.outcome, caveats: data.caveats ?? [] });
           // 拦截域由 outcome 携带（斥候审查在请求阶段返回；城门/瓮城在此回传），不再硬编码为瓮城。
           setPhase(data.outcome.ok
             ? { state: 'done' }
@@ -221,15 +238,20 @@ export default function Home() {
     setPhase({ state: 'timeout' });
   };
 
-  const submit = async (): Promise<void> => {
-    const question = input.trim();
-    if (!question || busy) return;
+  /** 澄清回答按字段合并：多轮澄清时后答的覆盖先答的，不让用户重填。 */
+  const mergeAnswers = (prev: ClarifyAnswer[], next: ClarifyAnswer[]): ClarifyAnswer[] => {
+    const map = new Map<string, ClarifyAnswer>();
+    for (const a of [...prev, ...next]) map.set(a.field, a);
+    return [...map.values()];
+  };
+
+  /** 统一提问通道：首次提问与「澄清后继续」共用。
+   *  reuseKey 非空时复用那条系统气泡（不再追加一轮问答），让澄清卡原地变成进度提示。 */
+  const askServer = async (question: string, answers?: ClarifyAnswer[], reuseKey?: number): Promise<void> => {
     cancelRef.current += 1; // 取消进行中的轮询
     setBusy(true);
-    setInput('');
     setCodeView({ state: 'pending' }); // 中间栏先进入生成态
-    pushItem({ role: 'user', text: question });
-    const sysKey = pushItem({ role: 'system', text: `${DOMAIN_LABELS.scout}正在探查…` });
+    const sysKey = reuseKey ?? pushItem({ role: 'system', text: `${DOMAIN_LABELS.scout}正在探查…` });
     setPhase({ state: 'submitting' });
     try {
       const res = await fetch('/api/ask', {
@@ -237,7 +259,13 @@ export default function Home() {
         headers: { 'content-type': 'application/json' },
         // llm = UI 运行时 override（事件时读取 localStorage，无 hydration 问题；未配置时省略字段）。
         // conversationId = 当前会话；未落地的新对话不带该字段，由服务端建会话后回传 id。
-        body: JSON.stringify({ question, llm: loadLlmOverride() ?? undefined, conversationId: conversationId ?? undefined }),
+        // clarify = 人在澄清卡上的回答（累计，不含模型推断的用途）。
+        body: JSON.stringify({
+          question,
+          llm: loadLlmOverride() ?? undefined,
+          conversationId: conversationId ?? undefined,
+          clarify: answers?.length ? answers : undefined,
+        }),
       });
       const data = (await res.json()) as PipelineResult & { conversationId?: string };
       if (data.ok) {
@@ -249,6 +277,19 @@ export default function Home() {
         patchItem(sysKey, { text: undefined }); // 撤下占位文案，等待轮询结果
         setPhase({ state: 'gate' });
         void pollLoop(data.taskId, sysKey);
+        return;
+      }
+      if (data.stage === 'clarify') {
+        // 未澄清不是失败：中间栏回到空态（还没生成任何代码），气泡换成问答卡。
+        setCodeView({ state: 'empty' });
+        setPhase({ state: 'idle' });
+        patchItem(sysKey, { text: undefined, clarify: data.clarify, question });
+        return;
+      }
+      if (data.stage === 'compliance') {
+        setCodeView({ state: 'empty' });
+        patchItem(sysKey, { text: undefined, compliance: { reason: data.reason, rule: data.rule }, question });
+        setPhase({ state: 'blocked', domain: 'scout' });
         return;
       }
       if (data.stage === 'ast') {
@@ -269,6 +310,24 @@ export default function Home() {
     } finally {
       setBusy(false);
     }
+  };
+
+  const submit = async (): Promise<void> => {
+    const question = input.trim();
+    if (!question || busy) return;
+    setInput('');
+    pushItem({ role: 'user', text: question });
+    setPendingAnswers([]); // 新问题：不带上一轮的澄清答案，避免需求串味
+    await askServer(question);
+  };
+
+  /** 澄清卡提交：卡片原地变成进度提示，答案与前面几轮合并后重发同一问题。 */
+  const answerClarify = async (key: number, question: string, answers: ClarifyAnswer[]): Promise<void> => {
+    if (busy) return;
+    const merged = mergeAnswers(pendingAnswers, answers);
+    setPendingAnswers(merged);
+    patchItem(key, { clarify: undefined, text: '已确认需求，开始生成…' });
+    await askServer(question, merged, key);
   };
 
   /** 运行用户编辑后的代码（FR-402 编辑扩展）：与 submit 共用签名投递与轮询，区别是不经 LLM 生成。
@@ -317,7 +376,29 @@ export default function Home() {
   };
 
   const renderSystem = (it: ChatItem): ReactNode => {
-    if (it.outcome) return <ResultView outcome={it.outcome} />;
+    // 澄清卡优先于一切：此时既没有结果也没有错误，只有「还没问清」。
+    if (it.clarify) {
+      return (
+        <ClarifyCard
+          draft={it.clarify.draft}
+          questions={it.clarify.questions}
+          initial={pendingAnswers}
+          disabled={busy}
+          onSubmit={(answers) => void answerClarify(it.key, it.question ?? '', answers)}
+        />
+      );
+    }
+    if (it.compliance) {
+      return (
+        <Alert
+          type="warning"
+          showIcon
+          message={`不做这件事：${it.compliance.rule}`}
+          description={it.compliance.reason}
+        />
+      );
+    }
+    if (it.outcome) return <ResultView outcome={it.outcome} caveats={it.caveats} />;
     if (it.reviewFailed) {
       // 代码展示已移至中间栏，气泡只保留拦截文案（FR-404）
       return (
