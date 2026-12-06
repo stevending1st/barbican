@@ -36,3 +36,37 @@ export function saveLlmOverride(override: LlmOverride | null): void {
   if (override) window.localStorage.setItem(LLM_CONFIG_STORAGE_KEY, JSON.stringify(override));
   else window.localStorage.removeItem(LLM_CONFIG_STORAGE_KEY);
 }
+
+/** 解析单字段：undefined→未设置；非字符串→非法；trim 后空串→视为未设置。 */
+function parseLlmField(src: Record<string, unknown>, field: string): { ok: true; value?: string } | { ok: false; reason: string } {
+  const raw = src[field];
+  if (raw === undefined) return { ok: true };
+  if (typeof raw !== 'string') return { ok: false, reason: `llm.${field} 须为字符串` };
+  const trimmed = raw.trim();
+  return { ok: true, value: trimmed === '' ? undefined : trimmed };
+}
+
+/** 请求体 `llm` 字段的边界校验（服务端路由共用）。
+ *  放在本文件而不是各路由里各写一份：/api/ask 与 /api/respec 解析的是同一个字段，
+ *  两处实现迟早会在「允许哪些 provider」上漂移——那时前端能选、后端却拒，最难查。
+ *  纯函数、零 node API，客户端也能引。 */
+export function parseLlmOverride(raw: unknown): { ok: true; override?: LlmOverride } | { ok: false; reason: string } {
+  if (raw === undefined || raw === null) return { ok: true };
+  if (typeof raw !== 'object' || Array.isArray(raw)) return { ok: false, reason: 'llm 须为对象' };
+  const src = raw as Record<string, unknown>;
+  const override: LlmOverride = {};
+
+  const providerParsed = parseLlmField(src, 'provider');
+  if (!providerParsed.ok) return { ok: false, reason: providerParsed.reason };
+  if (providerParsed.value !== undefined) {
+    const lowered = providerParsed.value.toLowerCase();
+    if (lowered !== 'mock' && lowered !== 'openai') return { ok: false, reason: 'llm.provider 须为 mock 或 openai' };
+    override.provider = lowered;
+  }
+  for (const field of ['model', 'baseUrl', 'apiKey'] as const) {
+    const parsed = parseLlmField(src, field);
+    if (!parsed.ok) return { ok: false, reason: parsed.reason };
+    if (parsed.value !== undefined) override[field] = parsed.value;
+  }
+  return { ok: true, override: Object.keys(override).length > 0 ? override : undefined };
+}

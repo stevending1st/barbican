@@ -14,6 +14,9 @@ import {
   taskFileName,
   sigFileName,
   type CallEnvelope,
+  type ExportSignature,
+  type SchemaField,
+  type TaskEnvelope,
   type TaskId,
 } from '@barbican/shared';
 import { resolveRepoRoot } from '@barbican/shared/node';
@@ -67,8 +70,27 @@ function deliver(makeName: (taskId: TaskId) => string, content: string): Deliver
   return { taskId, taskPath, sigPath };
 }
 
-export function signAndDeliver(code: string): DeliveryResult {
-  return deliver(taskFileName, code);
+/** 一次性分析的规格伴随信息：随代码一起签名投递，供域 3 做执行期契约校验。
+ *  不传则投纯代码（人手工编辑的重跑、调试投递）——那类投递没有与代码同源的规格，
+ *  硬编一份出来只会让契约校验去核对一个没人承诺过的清单。 */
+export interface TaskSpecInput {
+  specId?: string;
+  outputSchema?: SchemaField[];
+  outputShape?: ExportSignature['outputShape'];
+}
+
+export function signAndDeliver(code: string, spec?: TaskSpecInput): DeliveryResult {
+  // 有列清单时才装信封：清单与代码在同一份被签名的投递物里，途中改不了其中一半。
+  // 这一步是 FR-603「执行期契约校验」的前提——只投代码的话，域 3 无从比对，只能跳过。
+  if (!spec?.outputSchema?.length) return deliver(taskFileName, code);
+  const envelope: TaskEnvelope = {
+    kind: 'task',
+    code,
+    ...(spec.specId ? { specId: spec.specId } : {}),
+    outputSchema: spec.outputSchema,
+    ...(spec.outputShape ? { outputShape: spec.outputShape } : {}),
+  };
+  return deliver(taskFileName, JSON.stringify(envelope));
 }
 
 /** 带参调用投递（B2）：打包调用信封 → 签名 → 摆渡。域 1 不读注册表、不碰函数实现，

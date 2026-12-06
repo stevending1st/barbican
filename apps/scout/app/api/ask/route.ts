@@ -7,39 +7,8 @@
 import { runPipeline } from '@/lib/pipeline';
 import { resolveLlm } from '@/lib/llm';
 import { ensureConversation, isConversationId, recordAsk, recordInfeasible } from '@/lib/session-store';
-import type { LlmOverride } from '@/lib/llm-config';
+import { parseLlmOverride } from '@/lib/llm-config';
 import type { ClarifyAnswer } from '@barbican/shared';
-
-/** 解析单字段：undefined→未设置；非字符串→非法；trim 后空串→视为未设置。 */
-function parseLlmField(src: Record<string, unknown>, field: string): { ok: true; value?: string } | { ok: false; reason: string } {
-  const raw = src[field];
-  if (raw === undefined) return { ok: true };
-  if (typeof raw !== 'string') return { ok: false, reason: `llm.${field} 须为字符串` };
-  const trimmed = raw.trim();
-  return { ok: true, value: trimmed === '' ? undefined : trimmed };
-}
-
-/** 可选 llm 字段边界校验：畸形→原因（路由层置 400）；未知多余字段忽略（与既有宽容风格一致）。 */
-function parseLlmOverride(raw: unknown): { ok: true; override?: LlmOverride } | { ok: false; reason: string } {
-  if (raw === undefined || raw === null) return { ok: true };
-  if (typeof raw !== 'object' || Array.isArray(raw)) return { ok: false, reason: 'llm 须为对象' };
-  const src = raw as Record<string, unknown>;
-  const override: LlmOverride = {};
-
-  const providerParsed = parseLlmField(src, 'provider');
-  if (!providerParsed.ok) return { ok: false, reason: providerParsed.reason };
-  if (providerParsed.value !== undefined) {
-    const lowered = providerParsed.value.toLowerCase();
-    if (lowered !== 'mock' && lowered !== 'openai') return { ok: false, reason: 'llm.provider 须为 mock 或 openai' };
-    override.provider = lowered;
-  }
-  for (const field of ['model', 'baseUrl', 'apiKey'] as const) {
-    const parsed = parseLlmField(src, field);
-    if (!parsed.ok) return { ok: false, reason: parsed.reason };
-    if (parsed.value !== undefined) override[field] = parsed.value;
-  }
-  return { ok: true, override: Object.keys(override).length > 0 ? override : undefined };
-}
 
 /** 澄清回答的边界校验（FR-601）：只接受已知字段名与字符串数组，形态不对就 400。
  *  取值是否合法由 shared 层的 applyClarifyAnswers 判定——那层知道每个字段的合法域，

@@ -12,6 +12,7 @@ import { loadLlmOverride } from '@/lib/llm-config';
 import {
   DOMAIN_LABELS,
   LIMITS,
+  type AlgorithmSpec,
   type ClarifyAnswer,
   type ClarifyQuestion,
   type FeasibilityVerdict,
@@ -24,6 +25,7 @@ import { CodePanel, type CodePanelView } from './components/CodePanel';
 import { ResultView } from './components/ResultView';
 import { ClarifyCard, type ClarifyPolicy } from './components/ClarifyCard';
 import { VerdictCard } from './components/VerdictCard';
+import { SpecCard, type SpecSubmitResult } from './components/SpecCard';
 
 const { TextArea } = Input;
 const { Title, Text } = Typography;
@@ -56,8 +58,8 @@ interface ConversationTurn {
   durationMs: number | null;
   code: string;
   outcome: TaskOutcome | null;
-  /** 该轮生效的算法规格（回放时用它的 caveats 还原边界声明）。 */
-  spec?: { caveats?: string[] } | null;
+  /** 该轮生效的算法规格（回放时既用它还原边界声明，也用它渲染规格卡）。 */
+  spec?: AlgorithmSpec | null;
   /** 该轮的可行性裁决（段2）。老记录与未做裁决的轮次为空。 */
   verdict?: FeasibilityVerdict | null;
   /** 状态 blocked 时的理由原文。 */
@@ -101,6 +103,11 @@ interface ChatItem {
   compliance?: { reason: string; rule: string };
   /** FR-603：随结果返回的边界声明。 */
   caveats?: string[];
+  /** FR-603 编辑扩展：这一轮生效的算法规格。有它才渲染规格卡（可看可改）。
+   *  规格编辑重跑后这里换成新版，旧版留在会话库里，不被静默覆盖。 */
+  spec?: AlgorithmSpec;
+  /** 规格卡调 /api/respec 时用来定位「改哪一轮」——它只作查询键，新任务标识由服务端发。 */
+  specTaskId?: string;
   /** FR-602：段 2 的可行性裁决（探针核实过才为 viable/partial）。 */
   verdict?: FeasibilityVerdict;
   /** 裁决为不可行：本轮不生成代码，只有裁决与理由。 */
@@ -190,6 +197,9 @@ export default function Home() {
           role: 'system',
           outcome: r.outcome ?? undefined,
           caveats: r.spec?.caveats ?? [],
+          // 规格卡回放：老记录没有 spec（FR-603 之前写入的），此时不渲染卡片，而不是补一份猜的。
+          spec: r.spec ?? undefined,
+          specTaskId: r.spec ? r.taskId : undefined,
           verdict: r.verdict ?? undefined,
           infeasible: blocked ? { reason: r.reason ?? '已判定不可行' } : undefined,
           text: blocked ? undefined : r.outcome ? undefined : '（该轮未取到执行结果，可能已超时）',
@@ -306,7 +316,7 @@ export default function Home() {
         }
         setCodeView({ state: 'success', code: data.code, taskId: data.taskId });
         // 裁决与代码同路进气泡：人先看「能不能做」，再看「算出来什么」。
-        patchItem(sysKey, { text: undefined, verdict: data.verdict }); // 撤下占位文案，等待轮询结果
+        patchItem(sysKey, { text: undefined, verdict: data.verdict, spec: data.spec, specTaskId: data.taskId }); // 撤下占位文案，等待轮询结果
         setPhase({ state: 'gate' });
         void pollLoop(data.taskId, sysKey);
         return;
@@ -415,6 +425,66 @@ export default function Home() {
     }
   };
 
+  /** 按人改后的规格重新生成（FR-603 编辑扩展）。与另外两个入口的边界：
+   *  - 与 runEdited 的区别：代码仍由模型生成，只是输入换成一份人改过的规格；
+   *  - 与 submit 的区别：不重走意图与裁决，那两层没变，重问一遍只会让人重答已答过的话。
+   *  结果原地回到那张规格卡所在的对话气泡：人是在这张卡上改的，回执也该落回同一处。 */
+  const respec = async (itemKey: number, taskId: string, draft: AlgorithmSpec): Promise<SpecSubmitResult> => {
+    if (running || busy) return { ok: false, reason: '上一次投递还在进行，请稍后再试' };
+    const beforePhase = phase;
+    const beforeCodeView = codeView;
+    cancelRef.current += 1;
+    setRunning(true);
+    setCodeView({ state: 'pending' });
+    setPhase({ state: 'submitting' });
+    patchItem(itemKey, { outcome: undefined, reviewFailed: false, reviewReason: undefined });
+    try {
+      const res = await fetch('/api/respec', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ taskId, spec: draft, llm: loadLlmOverride() ?? undefined }),
+      });
+      const data = (await res.json()) as {
+        ok: boolean;
+        stage?: string;
+        reason?: string;
+        code?: string;
+        taskId?: string;
+        spec?: AlgorithmSpec;
+        restored?: string[];
+        specApplied?: boolean;
+        conversationId?: string;
+      };
+      if (data.ok && data.taskId && data.code) {
+        if (data.conversationId) setConversationId(data.conversationId);
+        setCodeView({ state: 'success', code: data.code, taskId: data.taskId });
+        patchItem(itemKey, { spec: data.spec, specTaskId: data.taskId, text: undefined });
+        setPhase({ state: 'gate' });
+        void pollLoop(data.taskId, itemKey);
+        return { ok: true, restored: data.restored, specApplied: data.specApplied };
+      }
+      if (data.stage === 'ast') {
+        // 拦截时保留被拒代码：中间栏要高亮标出问题行，且原气泡仍留着规格卡供继续修改。
+        setCodeView({ state: 'blocked', code: data.code, reason: data.reason });
+        patchItem(itemKey, { reviewFailed: true, reviewReason: data.reason });
+        setPhase({ state: 'blocked', domain: 'scout' });
+        return { ok: false, reason: data.reason };
+      }
+      // 规格本身被收口拒绝时**什么都没发生**：没有生成、没有投递。此时把中间栏与状态面板
+      // 恢复到进入前的样子——原代码还在那儿（人可能还要看），也不留 submitting 的假进度。
+      setPhase(beforePhase);
+      setCodeView(beforeCodeView);
+      return { ok: false, reason: data.reason ?? '规格未通过校验' };
+    } catch (err) {
+      const reason = `重新生成失败：${err instanceof Error ? err.message : String(err)}`;
+      setCodeView({ state: 'error', reason });
+      setPhase({ state: 'blocked', domain: 'scout' });
+      return { ok: false, reason };
+    } finally {
+      setRunning(false);
+    }
+  };
+
   const renderSystem = (it: ChatItem): ReactNode => {
     // 澄清卡优先于一切：此时既没有结果也没有错误，只有「还没问清」。
     if (it.clarify) {
@@ -466,6 +536,36 @@ export default function Home() {
             style={{ marginBottom: 8 }}
           />
           {it.verdict ? <VerdictCard verdict={it.verdict} /> : null}
+        </div>
+      );
+    }
+    if (it.spec) {
+      // 规格卡与结果同处一个气泡：人审的是规格、验收的是结果，分两处会让人来回翻。
+      // 拦截时也留在这张卡上——代码被拦说明规格与实际代码对不上，正是该改规格的时刻。
+      return (
+        <div>
+          {it.verdict ? <VerdictCard verdict={it.verdict} /> : null}
+          <SpecCard
+            spec={it.spec}
+            disabled={running || busy}
+            onSubmit={(draft) =>
+              it.specTaskId
+                ? respec(it.key, it.specTaskId, draft)
+                : Promise.resolve({ ok: false, reason: '找不到本轮任务标识，无法按规格重新生成' })
+            }
+          />
+          {it.reviewFailed ? (
+            <Alert
+              type="error"
+              showIcon
+              message="瓮城拦截"
+              description={`拦截域：${DOMAIN_LABELS.scout}审查 —— ${it.reviewReason ?? ''}（代码见中间栏）`}
+            />
+          ) : it.outcome ? (
+            <ResultView outcome={it.outcome} caveats={it.caveats} />
+          ) : (
+            <Text type="secondary">{it.text ?? '摆渡与沙箱执行中…'}</Text>
+          )}
         </div>
       );
     }

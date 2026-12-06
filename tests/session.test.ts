@@ -7,7 +7,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
-import type { FeasibilityVerdict, IntentSpec } from '@barbican/shared';
+import type { AlgorithmSpec, FeasibilityVerdict, IntentSpec } from '@barbican/shared';
 
 const dir = mkdtempSync(path.join(tmpdir(), 'barbican-session-'));
 const dbPath = path.join(dir, 'sessions.db');
@@ -66,6 +66,16 @@ const intent: IntentSpec = {
   constraints: [],
 };
 
+const specFixture: AlgorithmSpec = {
+  id: 'spec-v1',
+  intentId: intent.id,
+  inputs: [],
+  steps: [{ order: 1, action: '按地区聚合资源数', target: 'gov_resources' }],
+  rules: [],
+  outputSchema: [{ name: '地区', type: 'string', description: '资源所在地区' }],
+  caveats: ['目录口径不代表业务事实。'],
+};
+
 const verdict: FeasibilityVerdict = {
   intentId: intent.id,
   sources: [],
@@ -88,7 +98,12 @@ const verdict: FeasibilityVerdict = {
   db.close();
   check('迁移 已补 verdict_json 列', cols.includes('verdict_json'));
   check('迁移 已补 reason 列', cols.includes('reason'));
-  check('迁移 结构版本已前进', SESSIONS_SCHEMA_VERSION_FOR_TEST >= 4, String(SESSIONS_SCHEMA_VERSION_FOR_TEST));
+  check('迁移 已补 spec_source 列', cols.includes('spec_source'));
+  check('迁移 结构版本已前进', SESSIONS_SCHEMA_VERSION_FOR_TEST >= 5, String(SESSIONS_SCHEMA_VERSION_FOR_TEST));
+  // 老记录没有「规格来源」这个概念，按模型产出计——不能填一个空的第三种值，
+  // 那会让「契约是谁定的」这个问题在历史记录上永远无解。
+  check('迁移 老记录规格来源按 model 计', old?.specSource === 'model', String(old?.specSource));
+  check('迁移 老记录会话归属可查', old?.conversationId === '11111111-1111-4111-8111-111111111111', String(old?.conversationId));
 }
 
 // ─────────── 不可行轮次：没有 taskId 也要能查回来 ───────────
@@ -137,6 +152,24 @@ const verdict: FeasibilityVerdict = {
   const after = getRecord('ask-task-1');
   check('可行 结果回填后裁决仍在', after?.verdict?.decision === 'partial');
   check('可行 状态转为 done', after?.status === 'done', after?.status);
+
+  // 规格来源：人改过的规格要能和模型产出区分开。契约由谁定，事后必须答得出——
+  // 「人改过契约」不等于「人审过算法」，两者责任不同，不能糊成一句。
+  recordAsk({
+    taskId: 'ask-task-edited',
+    question,
+    code: 'export default [];',
+    source: 'llm',
+    conversationId: convId,
+    intent,
+    spec: { ...specFixture, id: 'spec-v2', revisedFrom: 'spec-v1' },
+    specSource: 'edited',
+    verdict,
+  });
+  const editedRec = getRecord('ask-task-edited');
+  check('规格来源 edited 落库', editedRec?.specSource === 'edited', String(editedRec?.specSource));
+  check('规格版本链可取回', editedRec?.spec?.revisedFrom === 'spec-v1', String(editedRec?.spec?.revisedFrom));
+  check('默认规格来源为 model', after?.specSource === 'model', String(after?.specSource));
 
   // 回填只作用于 pending：给 blocked 记录喂一个结果，状态不能被改写成 done——
   // 否则「当时判过不可行」的痕迹会被一次误投的结果抹掉。

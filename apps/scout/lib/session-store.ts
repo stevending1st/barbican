@@ -45,6 +45,9 @@ CREATE TABLE IF NOT EXISTS chat_records (
   -- 「当时按什么理解执行的」——模型现在怎么理解不重要，当时怎么理解才重要。
   intent_json TEXT,
   spec_json TEXT,
+  -- 这一轮的算法规格是模型产出的，还是人在界面上改过的。留档的意义：契约由谁定，
+  -- 事后必须答得出。人改过契约不等于人审过算法，两者责任不同，不能糊成一句。
+  spec_source TEXT NOT NULL DEFAULT 'model',
   -- FR-602：这一轮的可行性裁决。留档的意义是事后能回答「当时判的是可行还是不可行」——
   -- 裁决是执行前的一个判断，判错了要在事后能查到，而不是只剩一份已经跑完的结果。
   verdict_json TEXT,
@@ -74,12 +77,18 @@ function migrate(db: Database.Database): void {
   }
   db.exec('CREATE INDEX IF NOT EXISTS idx_chat_conversation ON chat_records (conversation_id, created_ms)');
 
-  // v3：意图与算法规格；v4：可行性裁决。缺列时写入会静默失败（no such column），所以必须显式补。
+  // v3：意图与算法规格；v4：可行性裁决；v5：规格来源（模型 / 人改）。
+  // 缺列时写入会静默失败（no such column），所以必须显式补。
   for (const col of ['intent_json', 'spec_json', 'verdict_json', 'reason']) {
     if (!has(col)) {
       db.exec(`ALTER TABLE chat_records ADD COLUMN ${col} TEXT`);
       log(`已迁移：chat_records 增加 ${col} 列`);
     }
+  }
+  // spec_source 有 NOT NULL 与缺省值：ALTER 时 SQLite 要求带常量缺省，否则老行无法填值。
+  if (!has('spec_source')) {
+    db.exec(`ALTER TABLE chat_records ADD COLUMN spec_source TEXT NOT NULL DEFAULT 'model'`);
+    log('已迁移：chat_records 增加 spec_source 列（历史记录按模型产出计）');
   }
 
   const orphan = db
@@ -101,6 +110,9 @@ function migrate(db: Database.Database): void {
 }
 
 export type CodeSource = 'llm' | 'mock' | 'edited';
+/** 算法规格的来源：model=段 3 生成；edited=人在界面上改过后重新生成。
+ *  两者都要留档——「契约是谁定的」与「代码是谁写的」是两个不同的问题。 */
+export type SpecSource = 'model' | 'edited';
 /** pending=已投递未回填；done=执行完成；failed=执行被拦；blocked=判定不可行，未投递。
  *  blocked 与 failed 必须分开：前者是「我们没让它跑」，后者是「跑起来被拒」，两者的
  *  事后追问完全不同（一个问「为什么判不可行」，一个问「哪道闸拒的」）。 */
@@ -110,6 +122,8 @@ export interface ChatRecordSummary {
   taskId: string;
   question: string;
   codeSource: CodeSource;
+  /** 这一轮算法规格的来源（model / edited）。老记录按 model 计。 */
+  specSource: SpecSource;
   status: RecordStatus;
   rowCount: number | null;
   errorDomain: string | null;
@@ -120,6 +134,8 @@ export interface ChatRecordSummary {
 
 export interface ChatRecordDetail extends ChatRecordSummary {
   code: string;
+  /** 该轮所属会话（老记录可能为 null）。规格编辑重跑要续写同一段对话，得知道它归哪。 */
+  conversationId: string | null;
   outcome: TaskOutcome | null;
   /** 当时采用的意图规格（段1）。老记录为 null。 */
   intent: IntentSpec | null;
@@ -162,7 +178,7 @@ export function isConversationId(value: unknown): value is string {
 /** 单例：dev 热重载会重复求值模块，用 globalThis 挂载避免反复打开同一文件。
  *  注意：持有者跨热重载存活，所以「结构版本」也要挂在它上面——否则本模块升级后
  *  连接仍是旧结构，migrate 永远不会补列（表现为写入静默失败：no such column）。 */
-const SCHEMA_VERSION = 4; // 2 = 会话分组；3 = 意图与算法规格；4 = 可行性裁决
+const SCHEMA_VERSION = 5; // 2 = 会话分组；3 = 意图与算法规格；4 = 可行性裁决；5 = 规格来源
 /** 仅供测试断言结构版本已前进；运行时代码不得依赖此值。 */
 export const SESSIONS_SCHEMA_VERSION_FOR_TEST = SCHEMA_VERSION;
 
@@ -280,6 +296,8 @@ export function recordAsk(input: {
   conversationId?: string | null;
   intent?: IntentSpec | null;
   spec?: AlgorithmSpec | null;
+  /** 规格来源：规格编辑重跑走 'edited'，其余按 'model'。 */
+  specSource?: SpecSource;
   verdict?: FeasibilityVerdict | null;
 }): void {
   const db = getDb();
@@ -288,8 +306,8 @@ export function recordAsk(input: {
     const now = Date.now();
     const code = input.code.length > MAX_CODE_BYTES ? input.code.slice(0, MAX_CODE_BYTES) : input.code;
     db.prepare(
-      `INSERT INTO chat_records (task_id, conversation_id, question, code, code_source, status, intent_json, spec_json, verdict_json, created_ms, created_at)
-       VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)
+      `INSERT INTO chat_records (task_id, conversation_id, question, code, code_source, status, intent_json, spec_json, spec_source, verdict_json, created_ms, created_at)
+       VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)
        ON CONFLICT(task_id) DO NOTHING`,
     ).run(
       input.taskId,
@@ -299,6 +317,7 @@ export function recordAsk(input: {
       input.source,
       safeJson(input.intent),
       safeJson(input.spec),
+      input.specSource ?? 'model',
       safeJson(input.verdict),
       now,
       new Date(now).toISOString(),
@@ -383,9 +402,11 @@ export function recordOutcome(taskId: string, outcome: TaskOutcome): void {
 
 type RawRow = {
   task_id: string;
+  conversation_id?: string | null;
   question: string;
   code: string;
   code_source: CodeSource;
+  spec_source?: SpecSource | null;
   status: RecordStatus;
   outcome_json: string | null;
   intent_json?: string | null;
@@ -404,6 +425,7 @@ function toSummary(r: RawRow): ChatRecordSummary {
     taskId: r.task_id,
     question: r.question,
     codeSource: r.code_source,
+    specSource: r.spec_source === 'edited' ? 'edited' : 'model',
     status: r.status,
     rowCount: r.row_count,
     errorDomain: r.error_domain,
@@ -421,7 +443,7 @@ export function listRecords(limit = 50): ChatRecordSummary[] {
     const capped = Math.min(Math.max(limit, 1), 200);
     const rows = db
       .prepare(
-        `SELECT task_id, question, '' AS code, code_source, status, outcome_json, row_count,
+        `SELECT task_id, question, '' AS code, code_source, spec_source, status, outcome_json, row_count,
                 error_domain, error_code, created_at, duration_ms
            FROM chat_records ORDER BY created_ms DESC LIMIT ?`,
       )
@@ -448,6 +470,7 @@ function toDetail(r: RawRow): ChatRecordDetail {
   return {
     ...toSummary(r),
     code: r.code,
+    conversationId: r.conversation_id ?? null,
     outcome: parseJson<TaskOutcome>(r.outcome_json),
     intent: parseJson<IntentSpec>(r.intent_json),
     spec: parseJson<AlgorithmSpec>(r.spec_json),

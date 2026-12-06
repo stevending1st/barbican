@@ -207,7 +207,7 @@ export async function runPipeline(
     const review = reviewCode(code);
     if (review.ok) {
       try {
-        const { taskId } = signAndDeliver(code);
+        const { taskId } = signAndDeliver(code, { specId: spec.id, outputSchema: spec.outputSchema });
         log(`生成代码已通过审查，签名投递（taskId: ${taskId}）：`);
         console.log(code); // PRD 6.2 场景 1：外网终端打印生成代码
         return { ok: true, taskId, code, intent, spec, verdict };

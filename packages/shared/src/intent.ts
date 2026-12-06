@@ -487,6 +487,94 @@ export function normalizeAlgorithmSpec(
   return { ok: true, spec: { id: expect.id, intentId: expect.intentId, inputs, steps, rules, outputSchema, caveats } };
 }
 
+/** 人工编辑规格时允许的边界声明上限。与 normalizeAlgorithmSpec 内部同值，
+ *  单独导出是因为编辑路径要先算「人写的 + 系统补的」有没有超，不能等被静默截断后才发现。 */
+export const MAX_CAVEATS = 10;
+
+/** 用途决定的强制边界声明：**只能由系统补写，人不能删**。
+ *
+ *  为什么要单列一条路径而不是混在 caveats 里：这几句不是内容，是责任边界——日后追责时
+ *  「系统提示过不能这样用」就靠它。既然让人编辑规格，就必须防住「人为了清爽把提示删掉」，
+ *  否则这个功能等于给责任边界开了一个一键删除口。
+ *  与用途绑定（internal-decision + 个人 / demonstration / external-attestation）推理而来，
+ *  不交给任何人填。 */
+export function mandatoryUsageCaveats(intent: {
+  usage: UsageScope;
+  subject: { kind: SubjectKind };
+}): string[] {
+  const out: string[] = [];
+  if (intent.usage === 'internal-decision' && intent.subject.kind === 'person') {
+    out.push('结论涉及个人，仅限内部决策参考，不得作为对外证明或对个人权益处分的依据。');
+  }
+  if (intent.usage === 'demonstration') {
+    out.push('本结论为架构演示产物，不得用于实际业务决策。');
+  }
+  if (intent.usage === 'external-attestation') {
+    out.push(
+      `对外出证用途需由法定出证主体复核；本系统只提供数据侧佐证（用途：${USAGE_SCOPE_LABELS[intent.usage].label}）。`,
+    );
+  }
+  return out;
+}
+
+export interface SpecEditContext {
+  /** 新版规格标识（由服务端发，沿用它就是「旧版本被静默替换」）。 */
+  id: string;
+  intentId: string;
+  usage: UsageScope;
+  subjectKind: SubjectKind;
+  /** 上一版规格 id。写入 spec.revisedFrom，构成版本链。 */
+  revisedFrom?: string;
+}
+
+/** 人工编辑规格的收口：结构校验 → 强制边界声明补回 → 版本溯源。
+ *
+ *  与「模型产出的规格」走同一套 normalize：编辑过的规格同样是不可信输入，人也会写错
+ *  （空 steps、类型错配、minimum > maximum 都照样拒）。区别只有两处：
+ *   1. 强制边界声明按用途补回，并把「补回了哪几条」如实返回——静默补回等于骗人
+ *      「你的修改生效了」，实际系统又加回去，下次看到就以为是自己写的；
+ *   2. 记 revisedFrom，让版本链可追。
+ *
+ *  这里不拒绝「人改 outputSchema」：契约本来就该由人定。但必须认清这道闸的边界——
+ *  它防的是「代码交付与人声明的不一致」，防不了「人自己把契约改宽」。后者是权限下放，
+ *  不是漏洞，靠 spec_source 留痕让事后能看出这一版契约是人定的。 */
+export function applySpecEdit(
+  raw: unknown,
+  ctx: SpecEditContext,
+): { ok: true; spec: AlgorithmSpec; restored: string[] } | { ok: false; reason: string } {
+  const mandatory = mandatoryUsageCaveats({ usage: ctx.usage, subject: { kind: ctx.subjectKind } });
+  // 先算条数再交给 normalize：cleanStringList 会静默 slice(0, 10)，等它截断完再补强制条目，
+  // 结果是「人写的末尾几条被悄悄丢掉、系统条目还占位」——人被改了自己的规格却不知情。
+  const rawCaveats = Array.isArray((raw as { caveats?: unknown } | null)?.caveats)
+    ? ((raw as { caveats: unknown[] }).caveats.filter((c): c is string => typeof c === 'string' && c.trim() !== '').length)
+    : 0;
+  if (rawCaveats + mandatory.length > MAX_CAVEATS) {
+    return {
+      ok: false,
+      reason: `边界声明最多 ${MAX_CAVEATS} 条：你写了 ${rawCaveats} 条，本用途必须由系统补写 ${mandatory.length} 条，请先精简`,
+    };
+  }
+
+  const normalized = normalizeAlgorithmSpec(raw, { id: ctx.id, intentId: ctx.intentId });
+  if (!normalized.ok) return normalized;
+
+  // 与强制条目同文的先摘掉，再把强制条目整体前置：顺序确定，去重不靠「人有没有写对」。
+  const key = (s: string): string => s.trim();
+  const mandatoryKeys = new Set(mandatory.map(key));
+  const kept = normalized.spec.caveats.filter((c) => !mandatoryKeys.has(key(c)));
+  const restored = mandatory.filter((m) => !normalized.spec.caveats.some((c) => key(c) === key(m)));
+
+  return {
+    ok: true,
+    spec: {
+      ...normalized.spec,
+      caveats: [...mandatory, ...kept],
+      ...(ctx.revisedFrom ? { revisedFrom: ctx.revisedFrom } : {}),
+    },
+    restored,
+  };
+}
+
 /** 规格 → 生成提示词中的一段。代码生成只允许翻译它，不允许增加逻辑。
  *  写成「已定事项」而非「参考信息」：语气决定模型是照着写还是自由发挥。 */
 export function renderSpecForPrompt(spec: AlgorithmSpec): string {

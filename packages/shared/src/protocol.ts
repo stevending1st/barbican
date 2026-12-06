@@ -1,5 +1,7 @@
 /** 摆渡协议：任务/结果文件契约与错误码（对应 PRD FR-105 / FR-201 / FR-203 / FR-306 / FR-401）。 */
 
+import type { ExportSignature, SchemaField } from './pipeline.js';
+
 /** 任务标识，UUID v4（FR-105）。 */
 export type TaskId = string;
 
@@ -75,6 +77,74 @@ export interface CallEnvelope {
   version?: string;
   /** 入参，JSON 可序列化；形态由 manifest.paramsSchema 约定 */
   params?: Record<string, unknown>;
+}
+
+/** 一次性分析的投递信封（.task.ts 的内容，整份被签名）。
+ *
+ *  为什么 .task.ts 里可能不是纯代码：执行期契约校验（FR-603）要把结果列与 outputSchema
+ *  逐列比对，可代码文本不携带「自己承诺了哪些列」。只投代码，域 3 就只能跳过校验，
+ *  「契约校验」于是退化成文档里的一句话——实测里人把输出列名改掉后照样跑绿，正是这个洞。
+ *
+ *  把列清单与代码放进**同一份被签名的投递物**，两者才真正是同一件事：换清单必须同时
+ *  换代码（一次签名动作），途中谁也改不了其中一半。这是「人审的规格 = 机器跑的代码」
+ *  在协议层的落点。
+ *
+ *  后向兼容：域 3 解析失败即按纯代码处理（老格式、手工投递、调试脚本都走这条路）。
+ *  文件名后缀沿用 .task.ts 不改——它是城门的触发器，与内容承载形式无关。 */
+export interface TaskEnvelope {
+  kind: 'task';
+  /** guest 侧执行的可执行代码（须符合沙箱约定）。 */
+  code: string;
+  /** 本轮算法规格的标识，随结果回指「这一版列清单是哪份规格定的」。 */
+  specId?: string;
+  /** 输出列清单。缺省时域 3 跳过契约校验——跳过就说跳过，不当成通过。 */
+  outputSchema?: SchemaField[];
+  /** 导出形态；缺省按 array 处理（与既有约定一致）。 */
+  outputShape?: ExportSignature['outputShape'];
+}
+
+/** 解析投递内容：是信封就返回结构化内容，否则视为纯代码。
+ *  解析失败不抛错——那是老格式的正常路径，为了统一而拒掉一条本来能跑的投递才是退步。 */
+export function parseTaskEnvelope(raw: string): { ok: true; envelope: TaskEnvelope } | { ok: false } {
+  const text = raw.trim();
+  if (!text.startsWith('{')) return { ok: false };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { ok: false };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { ok: false };
+  const src = parsed as Record<string, unknown>;
+  // kind 必须显式等于 'task'：调用信封（kind='call'）走的是另一条路径，不能混。
+  if (src.kind !== 'task') return { ok: false };
+  if (typeof src.code !== 'string' || src.code.trim() === '') return { ok: false };
+
+  const outputSchema: SchemaField[] = [];
+  if (Array.isArray(src.outputSchema)) {
+    for (const item of src.outputSchema) {
+      if (!item || typeof item !== 'object') continue;
+      const f = item as Record<string, unknown>;
+      if (typeof f.name !== 'string' || f.name.trim() === '') continue;
+      outputSchema.push({
+        name: f.name,
+        type: typeof f.type === 'string' ? f.type : 'unknown',
+        description: typeof f.description === 'string' ? f.description : '',
+      });
+    }
+  }
+  const shape = src.outputShape;
+  return {
+    ok: true,
+    envelope: {
+      kind: 'task',
+      code: src.code,
+      ...(typeof src.specId === 'string' && src.specId !== '' ? { specId: src.specId } : {}),
+      // 空清单视同未提供：一份空清单无法核对任何列，带上它只会让人以为「核对过了」。
+      ...(outputSchema.length > 0 ? { outputSchema } : {}),
+      ...(shape === 'array' || shape === 'object' || shape === 'scalar' ? { outputShape: shape } : {}),
+    },
+  };
 }
 
 /** 城门拦截凭证载荷：域 2 写入 {taskId}.reject，域 3 读取后翻译为 domain:'gate' 的 TaskFailure。 */

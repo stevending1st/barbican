@@ -19,11 +19,13 @@ import {
   rejectFileName,
   validateOutput,
   validateParams,
+  parseTaskEnvelope,
   type CallEnvelope,
   type DbRow,
   type ErrorCode,
   type FunctionManifest,
   type GateReject,
+  type TaskEnvelope,
   type TaskFailure,
   type TaskOutcome,
 } from '@barbican/shared';
@@ -155,6 +157,8 @@ async function main(): Promise<void> {
     let audit: { serviceId: string; serviceName: string; version: string; codeHash: string; digest: string } | null = null;
     /** 调用路径的制品契约：入参校验与结果校验共用同一份 manifest。 */
     let manifest: FunctionManifest | null = null;
+    /** 一次性分析的规格伴随信息（随代码同一份签名投递）：有 outputSchema 才能做契约校验。 */
+    let taskEnvelope: TaskEnvelope | null = null;
     try {
       const raw = readFileSync(taskPath, 'utf8');
       let code = raw;
@@ -180,6 +184,14 @@ async function main(): Promise<void> {
         if (!paramCheck.ok) {
           throw new DeliveryError(ERROR_CODES.PARAM_INVALID, `入参不符合契约：${formatIssues(paramCheck.issues)}`);
         }
+      } else {
+        // 信封解析失败即按纯代码执行：老格式、手工投递、调试脚本都走这条路。
+        // 此时 taskEnvelope 为空，契约校验如实跳过（不是「通过」）。
+        const parsedTask = parseTaskEnvelope(raw);
+        if (parsedTask.ok) {
+          code = parsedTask.envelope.code;
+          taskEnvelope = parsedTask.envelope;
+        }
       }
       const result = await runner.runTask(code, params);
       if (!result.ok) {
@@ -187,13 +199,20 @@ async function main(): Promise<void> {
       } else {
         // FR-603 结果校验：列名与类型必须与 outputSchema 一致。
         // 校验原始行（脱敏前）——假名化会把数字/id 变成字符串，之后的类型比对没有意义。
-        if (manifest) {
-          const outCheck = validateOutput(manifest.outputSchema, result.rows, manifest.outputShape);
+        // 两个来源都要看：注册制品的清单在 manifest，一次性分析的清单随投递信封进来。
+        // 只看 manifest 的话，一次性分析的契约校验会永远被跳过，而那个岗位恰恰是人改规格的地方。
+        const contract = manifest
+          ? { schema: manifest.outputSchema, shape: manifest.outputShape }
+          : taskEnvelope?.outputSchema
+            ? { schema: taskEnvelope.outputSchema, shape: taskEnvelope.outputShape }
+            : null;
+        if (contract) {
+          const outCheck = validateOutput(contract.schema, result.rows, contract.shape);
           if (!outCheck.ok) {
             throw new DeliveryError(ERROR_CODES.OUTPUT_CONTRACT_VIOLATION, `结果不符合契约：${formatIssues(outCheck.issues)}`);
           }
           if (!outCheck.columnsVerified) {
-            log(`调用 ${taskId} 返回空结果，列名无法核对（跳过，非通过）`);
+            log(`任务 ${taskId} 返回空结果，列名无法核对（跳过，非通过）`);
           }
         }
         // 出口链顺序：正则脱敏（FR-305）→ 不可逆假名化 + k-匿名（FR-307）→ 总量校验（FR-304）。

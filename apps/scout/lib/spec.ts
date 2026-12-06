@@ -10,9 +10,9 @@
  *  这一点写在 PRD 的风险表里，不在这里假装已经解决。
  */
 import {
+  mandatoryUsageCaveats,
   normalizeAlgorithmSpec,
   renderSpecForPrompt,
-  USAGE_SCOPE_LABELS,
   type AlgorithmSpec,
   type IntentSpec,
   type SchemaField,
@@ -143,21 +143,9 @@ const MOCK_SPECS: Record<MockFixtureKey, SpecTemplate> = {
 };
 
 /** 用途相关的边界声明：不随夹具变化，只能由 usage 推出。
- *  internal-decision 且对象为个人时，必须显式写明「不得对外出证」——
- *  这句话是日后追责时唯一能证明系统尽到提示义务的东西。 */
-function usageCaveats(intent: IntentSpec): string[] {
-  const out: string[] = [];
-  if (intent.usage === 'internal-decision' && intent.subject.kind === 'person') {
-    out.push('结论涉及个人，仅限内部决策参考，不得作为对外证明或对个人权益处分的依据。');
-  }
-  if (intent.usage === 'demonstration') {
-    out.push('本结论为架构演示产物，不得用于实际业务决策。');
-  }
-  if (intent.usage === 'external-attestation') {
-    out.push(`对外出证用途需由法定出证主体复核；本系统只提供数据侧佐证（用途：${USAGE_SCOPE_LABELS[intent.usage].label}）。`);
-  }
-  return out;
-}
+ *  实现已上提到 shared（`mandatoryUsageCaveats`）——规格编辑路径也要用它，
+ *  两处各写一份的话，日后改口径必有一处漏改，而漏的那一处正是「责任边界」。 */
+const usageCaveats = (intent: IntentSpec): string[] => mandatoryUsageCaveats(intent);
 
 function mockSpec(question: string, intent: IntentSpec, id: string): AlgorithmSpec {
   const template = MOCK_SPECS[matchMockFixture(question)];
