@@ -4,15 +4,19 @@
  *  城门校验失败的 .reject 凭证同落 inbound，本进程翻译成 domain:'gate' 的 error outcome（FR-404）。 */
 import { mkdirSync, readFileSync, writeFileSync, unlinkSync, existsSync } from 'node:fs';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import chokidar from 'chokidar';
 import {
+  CALL_SUFFIX,
   DIRS,
   ENV_KEYS,
   ERROR_CODES,
   LIMITS,
+  TASK_SUFFIX,
   resultFileName,
   errorFileName,
   rejectFileName,
+  type CallEnvelope,
   type DbRow,
   type ErrorCode,
   type GateReject,
@@ -24,8 +28,20 @@ import { createDbBridge } from './db.js';
 import { createSandboxRunner } from './sandbox.js';
 import { sanitizeRows, sanitizeText } from './sanitize.js';
 import { applyPrivacy, loadSalt } from './privacy.js';
+import { recordInvocation, resolveCallable } from './registry.js';
 
 const log = (...args: unknown[]) => console.log('[瓮城]', ...args);
+
+/** 投递物本身不可用（信封格式/函数未注册/未上线）：与沙箱执行失败区分开，
+ *  这类错误发生在执行之前，错误码要原样透出给调用方，不能被归成 UNKNOWN。 */
+class DeliveryError extends Error {
+  constructor(
+    readonly code: ErrorCode,
+    message: string,
+  ) {
+    super(message);
+  }
+}
 
 /** FR-304 出口兜底：脱敏后、落盘前的最终结果集校验。
  *  db.query 内的单次限制保护宿主内存；此处为唯一出口，防多次 query 拼接绕过总量上限。 */
@@ -46,6 +62,44 @@ function enforceOutputLimits(rows: DbRow[]): void {
   if (Buffer.byteLength(JSON.stringify(rows), 'utf8') > LIMITS.maxResultBytes) {
     throw new OutputLimitError(ERROR_CODES.OUTPUT_SIZE_LIMIT, '出口数据超限');
   }
+}
+
+/** 稳定序列化：入参摘要必须与键序无关，否则同样的调用会算出不同 digest，审计失去比对意义。 */
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'null';
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  const entries = Object.keys(value as Record<string, unknown>)
+    .sort()
+    .map((k) => `${JSON.stringify(k)}:${canonicalJson((value as Record<string, unknown>)[k])}`);
+  return `{${entries.join(',')}}`;
+}
+
+const paramsDigestOf = (params: unknown): string => createHash('sha256').update(canonicalJson(params ?? {})).digest('hex');
+
+/** 调用信封解析：签名字段之外的每个字段都要校验，否则「签名有效」会被误解为「内容是可信形态」。 */
+function parseCallEnvelope(raw: string): CallEnvelope {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error('调用信封不是合法 JSON');
+  }
+  const obj = parsed as Partial<CallEnvelope> | null;
+  if (!obj || typeof obj !== 'object' || obj.kind !== 'call') throw new Error('调用信封缺少 kind=call');
+  if (typeof obj.service !== 'string' || !/^[a-z0-9][a-z0-9-]{1,63}$/i.test(obj.service)) {
+    throw new Error('service 名称不合法');
+  }
+  if (obj.version !== undefined && (typeof obj.version !== 'string' || !/^\d+\.\d+\.\d+/.test(obj.version))) {
+    throw new Error('version 不合法');
+  }
+  if (obj.params !== undefined && (typeof obj.params !== 'object' || obj.params === null || Array.isArray(obj.params))) {
+    throw new Error('params 必须是对象');
+  }
+  const size = Buffer.byteLength(canonicalJson(obj.params ?? {}), 'utf8');
+  if (size > LIMITS.maxCallParamsBytes) {
+    throw new Error(`入参超过 ${LIMITS.maxCallParamsBytes} 字节上限`);
+  }
+  return obj as CallEnvelope;
 }
 
 async function main(): Promise<void> {
@@ -84,15 +138,37 @@ async function main(): Promise<void> {
 
   const processTask = async (taskPath: string): Promise<void> => {
     const base = path.basename(taskPath);
-    if (!base.endsWith('.task.ts')) return; // 仅处理任务文件；.sig 是否随渡待 M3 确认（FR-204）
-    const taskId = base.slice(0, -'.task.ts'.length);
+    // 两种投递物共用同一条通道与同一套验签：.task.ts 是一次性分析代码，.call.json 是
+    // 带参调用已注册函数。区别只在域 3 的解析方式，校验规则一字不改。
+    const isCall = base.endsWith(CALL_SUFFIX);
+    if (!isCall && !base.endsWith(TASK_SUFFIX)) return;
+    const taskId = base.slice(0, isCall ? -CALL_SUFFIX.length : -TASK_SUFFIX.length);
 
-    log(`捕获任务 ${taskId}，沙箱执行中…`);
+    log(`捕获${isCall ? '调用' : '任务'} ${taskId}，沙箱执行中…`);
     const t0 = Date.now();
     let outcome: TaskOutcome;
+    /** B3 审计上下文：仅调用路径有，执行结束后无论成败都落一条 invocations。 */
+    let audit: { serviceId: string; serviceName: string; version: string; codeHash: string; digest: string } | null = null;
     try {
-      const code = readFileSync(taskPath, 'utf8');
-      const result = await runner.runTask(code);
+      const raw = readFileSync(taskPath, 'utf8');
+      let code = raw;
+      let params: Record<string, unknown> = {};
+      if (isCall) {
+        const envelope = parseCallEnvelope(raw);
+        const lookup = resolveCallable(envelope.service, envelope.version);
+        if (!lookup.ok) throw new DeliveryError(lookup.code, lookup.reason);
+        // 实现由注册表提供：调用方只指定名字与参数，既拿不到也无法替换代码。
+        code = lookup.fn.code;
+        params = envelope.params ?? {};
+        audit = {
+          serviceId: lookup.service.id,
+          serviceName: lookup.fn.name,
+          version: lookup.fn.version,
+          codeHash: lookup.fn.codeHash,
+          digest: paramsDigestOf(params),
+        };
+      }
+      const result = await runner.runTask(code, params);
       if (!result.ok) {
         outcome = { taskId, ok: false, code: result.code, message: sanitizeText(result.message), domain: 'barbican' };
       } else {
@@ -114,7 +190,8 @@ async function main(): Promise<void> {
       }
     } catch (err) {
       // 单任务失败对主进程零影响（PRD 非功能需求）；兜住文件读写与出口限额异常。
-      const code: ErrorCode = err instanceof OutputLimitError ? err.code : ERROR_CODES.UNKNOWN;
+      const code: ErrorCode =
+        err instanceof DeliveryError ? err.code : err instanceof OutputLimitError ? err.code : ERROR_CODES.UNKNOWN;
       outcome = {
         taskId,
         ok: false,
@@ -122,6 +199,23 @@ async function main(): Promise<void> {
         message: sanitizeText(err instanceof Error ? err.message : String(err)),
         domain: 'barbican',
       };
+    }
+
+    // B3：调用留痕。放在落盘之后、日志之前——审计写不进去不能让已成功的调用变失败，
+    // 但成功与失败都要留一条，否则「失败调用」会从审计里消失。
+    if (audit) {
+      recordInvocation({
+        taskId,
+        serviceId: audit.serviceId,
+        serviceName: audit.serviceName,
+        version: audit.version,
+        codeHash: audit.codeHash,
+        paramsDigest: audit.digest,
+        ok: outcome.ok,
+        rowsCount: outcome.ok ? outcome.rows.length : undefined,
+        errorCode: outcome.ok ? undefined : outcome.code,
+        elapsedMs: Date.now() - t0,
+      });
     }
 
     // FR-306：结果落盘（FR-305 脱敏已在 outcome 构造处接入）；随后删除任务文件（外网副本已由 gate renameSync 销毁）。
@@ -172,13 +266,13 @@ async function main(): Promise<void> {
   const watcher = chokidar.watch(inboundDir, { ignoreInitial: true, depth: 0 });
   watcher.on('add', (file) => {
     const base = path.basename(file);
-    if (base.endsWith('.task.ts')) {
+    if (base.endsWith(TASK_SUFFIX) || base.endsWith(CALL_SUFFIX)) {
       chain = chain.then(() => processTask(file)).catch((err) => log('任务处理异常:', err));
     } else if (base.endsWith('.reject')) {
       chain = chain.then(() => processReject(file)).catch((err) => log('任务处理异常:', err));
     }
   });
-  log(`监听 inbound 任务/拦截凭证: ${inboundDir}`);
+  log(`监听 inbound 任务/调用/拦截凭证: ${inboundDir}`);
 
   const shutdown = () => {
     void watcher.close().then(() => {

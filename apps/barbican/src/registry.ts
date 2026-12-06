@@ -60,6 +60,26 @@ CREATE TABLE IF NOT EXISTS services (
 );
 CREATE INDEX IF NOT EXISTS idx_functions_name ON functions (name, created_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_services_artifact ON services (artifact_id);
+CREATE INDEX IF NOT EXISTS idx_services_status ON services (status);
+-- B3 调用审计：函数一旦对外提供，追责问的是「谁在何时调了哪份 codeHash、带什么参数、
+-- 拿到多少行」。没有这张表，"可审计"只覆盖任务链路，不覆盖函数调用。
+-- 只存入参摘要不存入参原文：审计要证明「同一入参可复算」，不需要留存调用方数据。
+CREATE TABLE IF NOT EXISTS invocations (
+  id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL,
+  service_id TEXT NOT NULL,
+  service_name TEXT NOT NULL,
+  version TEXT NOT NULL,
+  code_hash TEXT NOT NULL,
+  params_digest TEXT NOT NULL,
+  ok INTEGER NOT NULL,
+  rows_count INTEGER,
+  error_code TEXT,
+  elapsed_ms INTEGER NOT NULL,
+  called_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_invocations_service ON invocations (service_name, called_at DESC);
+CREATE INDEX IF NOT EXISTS idx_invocations_task ON invocations (task_id);
 `;
 
 export interface RegisteredFunction extends FunctionArtifact {
@@ -345,5 +365,131 @@ export function closeRegistry(): void {
   if (holder.db) {
     holder.db.close();
     holder.db = null;
+  }
+}
+
+/** 把某个版本的服务置为上线。注册制品（registerFunction）与对外提供服务是两件事：
+ *  前者是「代码能跑」，后者是「承诺这个实现对外负责」，中间的 promote 是可审计的决策点。 */
+export function promoteService(name: string, version: string): ServiceOutcome {
+  const db = getDb();
+  if (!db) return { ok: false, reason: '注册表不可用' };
+  try {
+    const fn = findByNameVersion(name, version);
+    if (!fn) return { ok: false, reason: `${name}@${version} 尚未注册` };
+    const row = db.prepare('SELECT * FROM services WHERE artifact_id = ?').get(fn.id) as RawServiceRow | undefined;
+    if (!row) return { ok: false, reason: `${name}@${version} 未挂服务，无法上线` };
+    const info = db.prepare("UPDATE services SET status = 'active' WHERE id = ?").run(row.id);
+    if (info.changes === 0) return { ok: false, reason: '状态更新未生效' };
+    return { ok: true, service: toService({ ...row, status: 'active' }) };
+  } catch (err) {
+    return { ok: false, reason: `写入失败：${err instanceof Error ? err.message : String(err)}` };
+  }
+}
+
+export type CallableLookup =
+  | { ok: true; fn: RegisteredFunction; service: ServiceInstance }
+  | { ok: false; code: 'FUNCTION_NOT_FOUND' | 'FUNCTION_NOT_LIVE'; reason: string };
+
+/** 按「函数名（+可选版本）」解析出可执行制品。
+ *  只有 active 的服务可被调用：draft 意味着实现还没被承诺，调用方拿到的结果无法归责。 */
+export function resolveCallable(name: string, version?: string): CallableLookup {
+  const db = getDb();
+  if (!db) return { ok: false, code: 'FUNCTION_NOT_FOUND', reason: '注册表不可用' };
+  try {
+    const sql = version
+      ? `SELECT s.id AS sid, s.artifact_id AS sa, s.endpoint AS se, s.status AS ss,
+                s.attestation_json AS sat, s.quota_json AS sq, s.created_at AS sca, f.*
+         FROM services s JOIN functions f ON f.id = s.artifact_id
+         WHERE f.name = ? AND f.version = ?`
+      : `SELECT s.id AS sid, s.artifact_id AS sa, s.endpoint AS se, s.status AS ss,
+                s.attestation_json AS sat, s.quota_json AS sq, s.created_at AS sca, f.*
+         FROM services s JOIN functions f ON f.id = s.artifact_id
+         WHERE f.name = ?`;
+    // 同函数可能有多版本在线，取最新注册的那条；调用方不指定版本即「用当前最新」。
+    const rows = db.prepare(`${sql} ORDER BY f.created_ms DESC`).all(...(version ? [name, version] : [name])) as
+      | (RawFunctionRow & { sid: string; sa: string; se: string; ss: string; sat: string; sq: string; sca: string })[]
+      | [];
+    if (rows.length === 0) {
+      return { ok: false, code: 'FUNCTION_NOT_FOUND', reason: `函数 ${name}${version ? `@${version}` : ''} 未注册或未挂服务` };
+    }
+    const active = rows.find((r) => r.ss === 'active') ?? null;
+    const picked = active ?? rows[0];
+    if (!active) {
+      return {
+        ok: false,
+        code: 'FUNCTION_NOT_LIVE',
+        reason: `函数 ${picked.name}@${picked.version} 已注册但未上线（status=${picked.ss}）`,
+      };
+    }
+    return {
+      ok: true,
+      fn: toFunction(picked),
+      service: toService({
+        id: picked.sid,
+        artifact_id: picked.sa,
+        endpoint: picked.se,
+        status: picked.ss,
+        attestation_json: picked.sat,
+        quota_json: picked.sq,
+        created_at: picked.sca,
+      }),
+    };
+  } catch (err) {
+    log(`解析可调用函数失败（${name}）：${err instanceof Error ? err.message : String(err)}`);
+    return { ok: false, code: 'FUNCTION_NOT_FOUND', reason: '注册表读取失败' };
+  }
+}
+
+export interface InvocationRecord {
+  taskId: string;
+  serviceId: string;
+  serviceName: string;
+  version: string;
+  codeHash: string;
+  paramsDigest: string;
+  ok: boolean;
+  rowsCount?: number;
+  errorCode?: string;
+  elapsedMs: number;
+}
+
+/** 落一条调用审计。失败只记日志不抛：审计写不进去不该让一次已经成功的调用变成失败。 */
+export function recordInvocation(rec: InvocationRecord): void {
+  const db = getDb();
+  if (!db) return;
+  try {
+    db.prepare(
+      `INSERT INTO invocations (id, task_id, service_id, service_name, version, code_hash,
+         params_digest, ok, rows_count, error_code, elapsed_ms, called_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      randomUUID(),
+      rec.taskId,
+      rec.serviceId,
+      rec.serviceName,
+      rec.version,
+      rec.codeHash,
+      rec.paramsDigest,
+      rec.ok ? 1 : 0,
+      rec.rowsCount ?? null,
+      rec.errorCode ?? null,
+      rec.elapsedMs,
+      new Date().toISOString(),
+    );
+  } catch (err) {
+    log(`调用审计写入失败（${rec.serviceName}）：${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+export function listInvocations(name?: string, limit = 20): Record<string, unknown>[] {
+  const db = getDb();
+  if (!db) return [];
+  try {
+    const rows = name
+      ? db.prepare('SELECT * FROM invocations WHERE service_name = ? ORDER BY called_at DESC LIMIT ?').all(name, limit)
+      : db.prepare('SELECT * FROM invocations ORDER BY called_at DESC LIMIT ?').all(limit);
+    return rows as Record<string, unknown>[];
+  } catch {
+    return [];
   }
 }

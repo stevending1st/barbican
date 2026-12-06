@@ -28,6 +28,9 @@ export interface AdmissionInput {
   manifest: FunctionManifest;
 }
 
+/** 能力模块允许被导入的导出名（白名单，顺序即报错文案顺序）。 */
+const ALLOWED_CAP_EXPORTS = new Set(['db', 'params']);
+
 /** 制品内容哈希：`sha256:<hex>`。这是未来硬件 TEE 远程证明的锚点——
  *  调用方用它校验 enclave 内跑的确实是注册过的那份代码。 */
 export function hashArtifact(code: string): string {
@@ -116,15 +119,16 @@ function inspectSource(code: string): {
       const spec = node.moduleSpecifier;
       const sourceOk = ts.isStringLiteral(spec) && spec.text === CAP_MODULE;
       const bindings = node.importClause?.namedBindings;
+      // 能力面白名单：db（取数）与 params（入参）。params 是输入不是能力，
+      // 但它与 db 同属宿主注入面，必须一起受白名单约束——否则任何名字都能被注入。
       const namedOk =
         !!bindings &&
         ts.isNamedImports(bindings) &&
-        bindings.elements.length === 1 &&
-        bindings.elements[0].name.text === 'db' &&
-        !bindings.elements[0].propertyName;
+        bindings.elements.length > 0 &&
+        bindings.elements.every((el) => ALLOWED_CAP_EXPORTS.has(el.name.text) && !el.propertyName);
       const noDefault = !node.importClause?.name;
       if (!sourceOk || !namedOk || !noDefault) {
-        importProblems.push(`仅允许 import { db } from '${CAP_MODULE}'`);
+        importProblems.push(`仅允许 import { ${[...ALLOWED_CAP_EXPORTS].join(', ')} } from '${CAP_MODULE}'`);
       }
     }
     if (ts.isExportDeclaration(node) && node.moduleSpecifier) {

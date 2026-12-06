@@ -9,11 +9,13 @@
   },
   "scripts": {
     "build": "pnpm --filter @barbican/shared build && pnpm -r build",
-    "test": "pnpm --filter @barbican/shared build && pnpm --filter @barbican/barbican exec tsx ../../tests/ast-review.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/sanitize.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/privacy.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/leak-guard.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/admission.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/registry.test.ts",
+    "test": "pnpm --filter @barbican/shared build && pnpm --filter @barbican/barbican exec tsx ../../tests/ast-review.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/sanitize.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/privacy.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/leak-guard.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/admission.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/registry.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/function-call.test.ts",
     "gen-keys": "node scripts/gen-keys.mjs",
     "seed-demo": "node scripts/seed-demo-db.mjs",
+    "promote": "node scripts/promote-service.mjs",
     "dev:scout": "pnpm --filter @barbican/scout dev",
     "dev:gate": "pnpm --filter @barbican/gate dev",
-    "dev:barbican": "pnpm --filter @barbican/barbican dev"
+    "dev:barbican": "pnpm --filter @barbican/barbican dev",
+    "seed-fn": "pnpm --filter @barbican/barbican exec tsx ../../scripts/seed-fn.ts"
   }
 }

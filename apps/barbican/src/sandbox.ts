@@ -9,12 +9,15 @@ import type { DbBridge } from './db.js';
 // 的 d.ts；运行时走 .mjs 真 ESM，default export 即 variant 本身，故仅在此做类型层矫正。
 const variant = qjsWasmfile as unknown as LoadQuickJsOptions;
 
-/** 白名单能力模块源码（能力模块库唯一成员；唯一导出 db，唯一宿主面 env.dbQuery）。
- *  以源码字符串经 nodeModules 内联挂载（NestedDirectoryJSON），无需落盘目录。 */
+/** 白名单能力模块源码（能力模块库唯一成员；宿主面 env 仅 dbQuery 与 params）。
+ *  以源码字符串经 nodeModules 内联挂载（NestedDirectoryJSON），无需落盘目录。
+ *  params 放在能力模块而非「调用 default 导出」：宿主拿到的 result.data 是序列化后的值，
+ *  无法回调 guest 内函数；把入参作为输入注入，是唯一不经宿主→guest 反向调用的通路。 */
 const CAP_MODULE_SOURCE = `
 export const db = {
-  query: (sql, params) => env.dbQuery(sql, params),
+  query: (sql, bind) => env.dbQuery(sql, bind),
 };
+export const params = env.params;
 `;
 
 /** 内存/栈限制（FR-301 未指定数值；此为本项目工作负载的合理值，压测后可调）。 */
@@ -40,8 +43,10 @@ export type TaskRunOutcome =
 export interface SandboxRunner {
   /** 启动预热：先跑一个最小任务，完成 WASM/context 冷启动（PRD 6.1）。 */
   warmUp(): Promise<void>;
-  /** 新 context 执行一个任务源码；单任务失败不影响进程存活（PRD 非功能需求）。 */
-  runTask(code: string): Promise<TaskRunOutcome>;
+  /** 新 context 执行一个任务源码；单任务失败不影响进程存活（PRD 非功能需求）。
+   *  params 为调用入参（B1）：guest 经 `import { params } from '@barbican/cap'` 读取，
+   *  缺省为空对象——零参数任务（一次性分析）与带参服务调用共用同一条执行路径。 */
+  runTask(code: string, params?: Record<string, unknown>): Promise<TaskRunOutcome>;
 }
 
 export async function createSandboxRunner(db: DbBridge): Promise<SandboxRunner> {
@@ -49,10 +54,10 @@ export async function createSandboxRunner(db: DbBridge): Promise<SandboxRunner> 
   // （spike TEST D 实测跨任务状态零泄漏）。
   const { runSandboxed } = await loadQuickJs(variant);
 
-  const sandboxOptions = () => ({
+  const sandboxOptions = (params: Record<string, unknown>) => ({
     allowFetch: false, // FR-301：网络真闸死（spike 实测 fetch 调用即抛）
     allowFs: false, // FR-301：无 fs 能力
-    env: { dbQuery: db.query }, // FR-301：env 仅注入能力桥接这一个宿主函数
+    env: { dbQuery: db.query, params }, // FR-301：宿主面仅能力桥接与入参
     // FR-302：仅挂载白名单能力模块，其余模块一律不挂载。
     nodeModules: { [CAP_MODULE]: { 'index.js': CAP_MODULE_SOURCE } },
     executionTimeout: LIMITS.execTimeoutMs, // FR-303：5000ms 熔断
@@ -61,7 +66,7 @@ export async function createSandboxRunner(db: DbBridge): Promise<SandboxRunner> 
     // 不设 dangerousSync（FR-301 明确禁用）；console 等其余选项保持默认。
   });
 
-  const execute = async (code: string): Promise<TaskRunOutcome> => {
+  const execute = async (code: string, params: Record<string, unknown> = {}): Promise<TaskRunOutcome> => {
     // 任务开始即重置宿主侧状态：错误槽、A3 取数预算、A1 列来源。
     // 串行执行下这是唯一的安全复位点；漏掉会让上一任务的预算/别名映射污染下一任务。
     db.resetTaskState();
@@ -75,7 +80,7 @@ export async function createSandboxRunner(db: DbBridge): Promise<SandboxRunner> 
 
     try {
       const result = await Promise.race([
-        runSandboxed(async ({ evalCode }) => evalCode(code), sandboxOptions()),
+        runSandboxed(async ({ evalCode }) => evalCode(code), sandboxOptions(params)),
         wallClock,
       ]);
 

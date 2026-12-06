@@ -21,6 +21,14 @@ export const rejectFileName = (taskId: TaskId): string => `${taskId}.reject`;
 export const resultFileName = (taskId: TaskId): string => `${taskId}.json`;
 export const errorFileName = (taskId: TaskId): string => `${taskId}.error`;
 
+/** 投递物后缀。两种投递物共用同一条摆渡通道与同一套验签规则，区别只在域 3 的解析方式：
+ *  .task.ts 是「一次性分析代码」，.call.json 是「对已注册函数的带参调用」。
+ *  不把调用塞进 .task.ts：调用方不该看得到、也不该能改写函数实现，两者是不同主体的产物。 */
+export const TASK_SUFFIX = '.task.ts';
+export const CALL_SUFFIX = '.call.json';
+/** 带参数调用：签名覆盖整份信封，因此 service/params 都在验签范围内，无法在摆渡途中被改参。 */
+export const callFileName = (taskId: TaskId): string => `${taskId}${CALL_SUFFIX}`;
+
 /** 默认摆渡目录（相对仓库根，FR-201）。 */
 export const DIRS = {
   outbound: 'tmp/outbound',
@@ -41,10 +49,29 @@ export const ERROR_CODES = {
   UNSAFE_QUERY: 'UNSAFE_QUERY',
   /** A3：单任务累计取数超出预算（次数/行数/体积任一超限） */
   QUERY_BUDGET_EXCEEDED: 'QUERY_BUDGET_EXCEEDED',
+  /** 调用方请求的函数名在注册表中不存在 */
+  FUNCTION_NOT_FOUND: 'FUNCTION_NOT_FOUND',
+  /** 函数已注册但尚未上线（status != active）：注册与对外提供服务是两个事件 */
+  FUNCTION_NOT_LIVE: 'FUNCTION_NOT_LIVE',
+  /** 调用信封不可解析或字段不合法 */
+  CALL_PAYLOAD_INVALID: 'CALL_PAYLOAD_INVALID',
   SANDBOX_ERROR: 'SANDBOX_ERROR',
   UNKNOWN: 'UNKNOWN',
 } as const;
 export type ErrorCode = (typeof ERROR_CODES)[keyof typeof ERROR_CODES];
+
+/** 带参调用信封（.call.json 的全部内容，整份被签名）。
+ *  调用方只说「要哪个函数的哪个版本、带什么参数」，拿不到也改不了函数实现——
+ *  实现由注册表按 codeHash 提供，这是「卖函数不卖数据」在协议上的落点。 */
+export interface CallEnvelope {
+  kind: 'call';
+  /** 函数名（注册表 functions.name） */
+  service: string;
+  /** 版本；省略时取该函数最新已上线的版本 */
+  version?: string;
+  /** 入参，JSON 可序列化；形态由 manifest.paramsSchema 约定 */
+  params?: Record<string, unknown>;
+}
 
 /** 城门拦截凭证载荷：域 2 写入 {taskId}.reject，域 3 读取后翻译为 domain:'gate' 的 TaskFailure。 */
 export interface GateReject {

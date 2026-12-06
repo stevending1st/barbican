@@ -21,4 +21,7 @@ export const LIMITS = {
   pollIntervalMs: 500,
   /** FR-401 前端最长等待 */
   pollMaxWaitMs: 15_000,
+  /** B1 调用入参序列化体积上限：入参与代码同走摆渡通道并同样被签名，
+   *  上限按「参数不该比代码更大」设定——超过多半是把数据塞进了参数。 */
+  maxCallParamsBytes: 8 * 1024,
 } as const;
