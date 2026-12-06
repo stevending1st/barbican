@@ -1,11 +1,21 @@
 /** 数字签名与投递（FR-105）：审查通过后以 Ed25519 私钥签名并写入 tmp/outbound/。
- *  taskId = UUID v4；签名载荷 = 任务文件原始字节（不做编码/换行归一化，与文件字节同源）；
+ *  taskId = UUID v4；签名载荷 = 投递文件原始字节（不做编码/换行归一化，与文件字节同源）；
  *  私钥自 SCOUT_PRIVATE_KEY_PATH 加载（PKCS#8 PEM，不硬编码）；
- *  .sig = 64 字节签名的小写 hex（128 字符，承 M3 城门验签契约）。 */
+ *  .sig = 64 字节签名的小写 hex（128 字符，承 M3 城门验签契约）。
+ *  两种投递物共用本通道：.task.ts（一次性代码）与 .call.json（带参调用已注册函数）。
+ *  调用信封整份被签名，因此 service/version/params 都在验签范围内，途中改参即验签失败。 */
 import { mkdirSync, readFileSync, writeFileSync, renameSync, existsSync } from 'node:fs';
 import path from 'node:path';
 import { randomUUID, createPrivateKey, sign, type KeyObject } from 'node:crypto';
-import { DIRS, ENV_KEYS, taskFileName, sigFileName, type TaskId } from '@barbican/shared';
+import {
+  DIRS,
+  ENV_KEYS,
+  callFileName,
+  taskFileName,
+  sigFileName,
+  type CallEnvelope,
+  type TaskId,
+} from '@barbican/shared';
 import { resolveRepoRoot } from '@barbican/shared/node';
 
 export interface DeliveryResult {
@@ -40,17 +50,29 @@ function loadPrivateKey(): KeyObject {
   }
 }
 
-export function signAndDeliver(code: string): DeliveryResult {
+/** 通用投递：内容原文签名后落盘，调用方只决定文件名。
+ *  taskId 由本函数生成并返回，文件名与签名对同一次投递必然一致。 */
+function deliver(makeName: (taskId: TaskId) => string, content: string): DeliveryResult {
   const taskId = randomUUID(); // UUID v4（FR-105）
-  const raw = Buffer.from(code, 'utf8'); // 文件字节与签名载荷同源，保证「原始字节」一致
+  const raw = Buffer.from(content, 'utf8'); // 文件字节与签名载荷同源，保证「原始字节」一致
   const sigHex = sign(null, raw, loadPrivateKey()).toString('hex');
 
   const outboundDir = path.join(resolveRepoRoot(), DIRS.outbound);
   mkdirSync(outboundDir, { recursive: true }); // scout 独立运行时确保投递区存在
 
-  const taskPath = path.join(outboundDir, taskFileName(taskId));
+  const taskPath = path.join(outboundDir, makeName(taskId));
   writeAtomic(taskPath, raw); // 原始字节直写，零归一化
   const sigPath = path.join(outboundDir, sigFileName(taskId));
   writeAtomic(sigPath, sigHex);
   return { taskId, taskPath, sigPath };
+}
+
+export function signAndDeliver(code: string): DeliveryResult {
+  return deliver(taskFileName, code);
+}
+
+/** 带参调用投递（B2）：打包调用信封 → 签名 → 摆渡。域 1 不读注册表、不碰函数实现，
+ *  只声明「调哪个函数、带什么参数」，实现由域 3 按 codeHash 从注册表取。 */
+export function signAndDeliverCall(envelope: CallEnvelope): DeliveryResult {
+  return deliver(callFileName, JSON.stringify(envelope));
 }

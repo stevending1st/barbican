@@ -7,7 +7,7 @@ import { mkdirSync, readFileSync, writeFileSync, existsSync, renameSync, unlinkS
 import path from 'node:path';
 import { createPublicKey, verify, type KeyObject } from 'node:crypto';
 import chokidar from 'chokidar';
-import { DIRS, ENV_KEYS, ERROR_CODES, LIMITS, sigFileName, rejectFileName, type ErrorCode } from '@barbican/shared';
+import { CALL_SUFFIX, DIRS, ENV_KEYS, ERROR_CODES, LIMITS, TASK_SUFFIX, sigFileName, rejectFileName, type ErrorCode } from '@barbican/shared';
 import { resolveRepoRoot } from '@barbican/shared/node';
 
 // ---- 彩色日志（FR-205）：拦截红 / 成功绿 / 过程黄；TTY 与 NO_COLOR 感知 ----
@@ -118,9 +118,11 @@ async function main(): Promise<void> {
 
   const processDelivery = async (taskPath: string): Promise<void> => {
     const base = path.basename(taskPath);
-    // FR-201：忽略 .sig 独立事件，避免重复处理（触发器仅 .task.ts）。
-    if (!base.endsWith('.task.ts')) return;
-    const taskId = base.slice(0, -'.task.ts'.length);
+    // 触发条件只跟后缀有关，内容不做业务解读：城门不看这是代码还是调用信封，
+    // 体积/签名/编码三重校验对两者一致。.sig、.tmp 等其余文件一律忽略，避免重复处理。
+    const suffix = base.endsWith(TASK_SUFFIX) ? TASK_SUFFIX : base.endsWith(CALL_SUFFIX) ? CALL_SUFFIX : null;
+    if (!suffix) return;
+    const taskId = base.slice(0, -suffix.length);
     const sigPath = path.join(outboundDir, sigFileName(taskId));
 
     log(paint.yellow, `捕获投递物 ${base}`, '📦');
