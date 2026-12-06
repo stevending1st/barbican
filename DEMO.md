@@ -71,6 +71,28 @@ PRD §6 八分钟演示脚本的操作映射。话术要点见 PRD 6.3；本文�
 
 > 场景 2/4 的预置代码为演示道具（PRD 6.2 注记：非 LLM 真实提示注入产物）；mock 夹具与注入工具各覆盖一条路径，两条都可演。
 
+## 函数调用演示（M2 · 函数即服务）
+
+一次性分析演示完，接这一段说明「能力可以被固化、被调用、被追责」。
+
+```bash
+pnpm seed-fn                                  # 注册 region-catalog-rank@1.0.0 并挂服务
+pnpm promote region-catalog-rank 1.0.0        # draft → active（注册不等于上线）
+```
+
+| 演示点 | 命令 / 输入 | 预期 |
+|---|---|---|
+| 带参调用 | `curl -X POST localhost:3000/api/fn/region-catalog-rank -H 'content-type: application/json' -d '{"params":{"topN":3}}'` → 用返回的 taskId 查 `/api/result/{taskId}` | 3 行（浙江省 / 杭州市 / 金华市）+ `codeHash` + 1 条边界声明；`params.topN` 真进了沙箱，不是摆设 |
+| 参数类型不符 | `{"params":{"topN":"3"}}` | `PARAM_INVALID`「类型不符：期望 number，收到 string」；审计 `elapsed_ms` 约 0ms → **没进沙箱** |
+| 参数名拼错 | `{"params":{"topN":3,"topn":5}}` | `PARAM_INVALID`「未在契约中声明的参数」——不静默忽略，否则调用方会以为过滤生效了 |
+| 改参穿越 | 用 `node` 手工签名后在 `.call.json` 里把 `topN` 改掉 | 城门 `GATE_SIGNATURE_INVALID` 拦下，瓮城不执行 |
+| 未上线调用 | 先 `pnpm seed-fn`，跳过 promote 再调 | `FUNCTION_NOT_LIVE`，说明注册与对外服务是两个事件 |
+| 调用留痕 | `node -e "..."` 查 `data/registry.db` 的 `invocations` | 每条带 `code_hash`、`params_digest`、`rows_count`、`error_code`、`elapsed_ms`；**没有入参明文** |
+
+> 契约校验的边界必须说清：它证明的是「返回的列就是清单上承诺的列」，**不是**「数值算对了」。列名与类型对得上、口径仍可能错——后者只能靠人审规格与样例回归。演示时不要用「通过校验」代替「结论正确」。
+>
+> 结果校验（`OUTPUT_CONTRACT_VIOLATION`）在 UI 上不便演示（需要一份故意违约的制品），由 `tests/contract.test.ts` 覆盖：guest 里 `rows.map` 多加一列，准入十闸全过、执行成功，但执行期契约校验把它拦下——这正是「语法审查挡不住规格漂移」的具体形态。
+
 ## 注入工具（scripts/inject-task.mjs）
 
 ```
