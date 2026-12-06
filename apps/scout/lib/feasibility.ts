@@ -22,7 +22,7 @@ import {
 } from '@barbican/shared';
 import { chatComplete, resolveLlm } from './llm';
 import type { LlmOverride } from './llm-config';
-import { extractJsonObject } from './intent';
+import { extractJsonObject } from './json';
 import { readOutcome } from './result-store';
 import { signAndDeliverCall } from './sign-deliver';
 

@@ -1,17 +1,20 @@
-/** 段 1（意图规格）与段 3（算法规格）的**落库前校验与反问生成**。
+/** 段 1（意图）与段 3（算法规格）的**落库前判定与校验**。
  *
- *  这两段与前后的关键差别：它们的输入来自模型（自然语言 → 结构化），而模型输出必须按
- *  不可信输入处理——不能 `as IntentSpec` 一句断言就往下走。所以本文件只做三件事：
- *  严格校验、判定缺什么、把缺的变成能问出口的问题。
+ *  段 1 曾经是一次模型抽取：让模型读原话、输出 subjectKind / objective / constraints，
+ *  再按「不可信输入」收口。那套抽取被整个删掉了，理由不是「模型不准」，而是它**什么都没决定**：
+ *  粒度由 inferSubjectKind 定、目标就是原话本身、身份因子由 inferIdentityFactors 抽，
+ *  模型给出的每一项要么被确定性规则覆盖，要么没有任何人读。
+ *  留着它的代价是实打实的：一次多余的模型往返、一份要跟夹具同步的提示词，
+ *  以及「同一句话在夹具模式与模型模式下判定不同」——这个 bug 已经发生过一次。
  *
- *  `usage`（用途）不在本文件推断，也不允许模型填写：它决定合规边界与责任归属，只能由人确认。
- *  模型可以给 proposedUsage 供界面高亮，但绝不写入 usage——这条是 FR-601 的硬要求。
+ *  现在段 1 是纯函数：同一句话永远得到同一个意图，与模型无关、与线上/离线的模式无关。
+ *  「用对话框确认需求」仍然保留，但只在**确实推不出来**的地方出现（见 assessIntent）。
+ *
+ *  `usage`（用途）不允许推断：它决定合规边界与责任归属，只能由人给或由部署方策略给。
  *
  *  纯逻辑：无 LLM、无 IO、无副作用，可在客户端与测试里直接引用。 */
 
 import {
-  OUTPUT_FORMS,
-  SUBJECT_KINDS,
   USAGE_SCOPES,
   type AlgorithmSpec,
   type IntentSpec,
@@ -52,46 +55,36 @@ export const USAGE_SCOPE_LABELS: Record<UsageScope, { label: string; hint: strin
 /** 段 1 的**未完成态**。与 IntentSpec 并列而非复用，是为了让「缺字段」在类型上可见：
  *  IntentSpec 的字段非空即代表已澄清，任何空值都只能存在于草稿里。 */
 export interface IntentDraft {
-  /** 用户原话，留档用，不参与解析。 */
+  /** 用户原话。目标就是它本身——不再让模型改写，也不再单独抽一句「目标」。 */
   raw: string;
-  /** 模型抽取；模型没给或与确定性推断冲突时由系统修正（见 inferSubjectKind）。 */
-  subjectKind: SubjectKind | null;
-  /** 上面那个粒度是谁定的：model=模型原值，inferred=系统推断（含修正模型的情形）。 */
-  subjectKindSource?: 'model' | 'inferred';
+  /** 按原话线索推断的粒度（见 inferSubjectKind）。不设 null：推不出就落 other。 */
+  subjectKind: SubjectKind;
   identityFactors: string[];
-  objective: string | null;
-  outputForm: OutputForm | null;
-  /** 人工确认的用途。**模型永远不许写这里**。 */
+  /** 要回答什么问题。**就是原话**：用户开口问的那句，本身就是要回答的问题。 */
+  objective: string;
+  /** 人工确认或策略缺省的用途。这是草稿里唯一可能缺的字段。 */
   usage: UsageScope | null;
-  /** 模型提议的用途：仅用于界面高亮，未确认前不生效。 */
-  proposedUsage: UsageScope | null;
-  constraints: string[];
 }
 
-export function emptyDraft(raw: string): IntentDraft {
+/** 原话 → 草稿。没有模型调用。
+ *
+ *  意图的每一项都能从原话确定性推出（粒度、标识、目标），再问一次模型只会引入
+ *  「同一句话两个答案」的分叉——夹具模式判个体、模型模式判地区，这个 bug 真的发生过。
+ *  确定性不是保守，是让同一份输入在任何时候都过同一道闸。 */
+export function buildIntentDraft(question: string): IntentDraft {
+  const raw = question.trim();
   return {
     raw,
-    subjectKind: null,
-    identityFactors: [],
-    objective: null,
-    outputForm: null,
+    subjectKind: inferSubjectKind(raw),
+    identityFactors: inferIdentityFactors(raw),
+    objective: raw,
     usage: null,
-    proposedUsage: null,
-    constraints: [],
   };
 }
 
-/** 反问项。field 是稳定标识，前端据此把答案回填到对应字段。 */
-export type ClarifyField = 'subjectKind' | 'identityFactors' | 'objective' | 'outputForm' | 'usage';
-
-/** 字段 → 人话。用于「需先确认哪些事」这类摘要，避免把字段名直接抛给用户。 */
-export const CLARIFY_FIELD_LABELS: Record<ClarifyField, string> = {
-  subjectKind: '判断对象',
-  identityFactors: '关联标识',
-  objective: '要回答的问题',
-  outputForm: '结论形态',
-  usage: '用途',
-};
+/** 反问项。只剩用途一项：其余字段都是推断产物，问了也问不出更好的答案——
+ *  用户不会比系统更清楚「你要按地区还是按个人分析」，但用途只有他知道。 */
+export type ClarifyField = 'usage';
 
 export interface ClarifyOption {
   value: string;
@@ -127,10 +120,6 @@ export interface IntentAssessment {
   rejection: ComplianceRejection | null;
 }
 
-const isSubjectKind = (v: unknown): v is SubjectKind =>
-  typeof v === 'string' && (SUBJECT_KINDS as readonly string[]).includes(v);
-const isOutputForm = (v: unknown): v is OutputForm =>
-  typeof v === 'string' && (OUTPUT_FORMS as readonly string[]).includes(v);
 const isUsageScope = (v: unknown): v is UsageScope =>
   typeof v === 'string' && (USAGE_SCOPES as readonly string[]).includes(v);
 
@@ -149,30 +138,7 @@ const cleanStringList = (v: unknown, maxItems = 12, maxLen = 160): string[] => {
     .slice(0, maxItems);
 };
 
-/** 目标的最短长度：更短的话（「好吗」「嗯？」）承载不了目标，仍交给澄清。 */
-const MIN_OBJECTIVE_CHARS = 6;
-
-/** 提问特征。刻意收窄——「什么」这类过于宽泛的词不列入：
- *  误判的代价是 objective 填了一句不是目标的话，比 null 更糟（null 至少会触发反问）。 */
-const QUESTION_HINT =
-  /[?？]|哪[个些里儿种家块片条]|多少|多大|多远|多长|几[个家年天人]|怎么|如何|怎样|是否|能否|可否|能不能|可不可以|要不要|该不该|值不值|为什么|为何|吗\s*$/;
-
-/** 从原话推出目标：原话本身是问句时，它就是要回答的问题。
- *
- *  只在模型漏抽时兜底。此前「我想在杭州开一家水果店，选哪个小区比较好」的目标被模型
- *  判成空，系统于是反问「用一句话说明这次要回答什么问题」——用户明明已经问了，
- *  这一轮纯属白耗，而且会让人以为系统没在听。
- *  这里只做「摘取」，不做「改写」：改写会引入用户没说的分析维度，
- *  而澄清卡的职责是问清没说的事，不是替人重写需求。
- *  陈述式需求（「我想开一家水果店」）不兜底——它确实还没说要回答什么。 */
-export function inferObjective(raw: string): string | null {
-  const t = raw.trim();
-  if (t.length < MIN_OBJECTIVE_CHARS) return null;
-  if (!QUESTION_HINT.test(t)) return null;
-  return t.slice(0, 300);
-}
-
-/** 主体线索。顺序即优先级，**刻意往严判**：把聚合问题误判成个体，最多多一道确认；
+/** 主体线索。顺序即优先级，**刻意往严判**：把聚合问题误判成个体，最多多拒一次；
  *  把个体误判成聚合，则会放过一条个体核查——那是绕开 §1.4。
  *  「手机号」「个人征信」这类词不收：它们在聚合语境里同样常见（「各城市手机号覆盖率」），
  *  收进来会把正常的数据统计判成个体核查。只收真正指向单个主体的表述。 */
@@ -241,39 +207,6 @@ export function inferIdentityFactors(raw: string): string[] {
  *  直接当未提供——猜错的区间会在执行期拦掉本该通过的调用，比没有区间更糟。 */
 const cleanNumber = (v: unknown): number | undefined =>
   typeof v === 'number' && Number.isFinite(v) ? v : undefined;
-
-/** 把模型返回的 JSON（unknown）收成草稿。
- *  两处刻意保守：不认识的值一律丢弃（不猜最近似项）；usage 只进 proposedUsage。
- *  objective 例外：模型漏抽时从原话摘取（见 inferObjective）——它是用户自己说的话，
- *  不是系统猜的，摘取不违反「不替用户补默认值」。 */
-export function normalizeIntentDraft(raw: unknown, question: string): IntentDraft {
-  const src = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
-  const subject = (src.subject && typeof src.subject === 'object' ? src.subject : {}) as Record<string, unknown>;
-  const givenKind = isSubjectKind(subject.kind) ? subject.kind : isSubjectKind(src.subjectKind) ? src.subjectKind : null;
-  const outputFormRaw = src.outputForm ?? src.output_form;
-  const usageRaw = src.usage ?? src.usageGuess ?? src.usage_guess;
-  const objective = cleanString(src.objective, 300) ?? inferObjective(question);
-  const givenFactors = cleanStringList(subject.identityFactors ?? src.identityFactors, 6, 40);
-  const inferredKind = inferSubjectKind(question, objective);
-  // 粒度以推断为准：模型判 person、原话却是「统计各城市…」时，按个体拒掉等于误伤；
-  // 反向也要挡——模型判 region、原话却有单体线索（「这个城市里张三的涉诉」）时按 person 算。
-  // 模型的判断只在推断拿不准（other）时作为参考，不能让它在两个方向上取代确定性规则。
-  const subjectKind: SubjectKind =
-    inferredKind === 'person' ? 'person' : givenKind === 'person' ? inferredKind : (givenKind ?? inferredKind);
-  return {
-    raw: question,
-    // 粒度与目标都改为「模型给了就用、没给就推断」：这两个字段此前被当成必答项，
-    // 结果是把「用户没说元话」当成「用户没说需求」，用问题拦住整条链路。
-    subjectKind,
-    subjectKindSource: givenKind === subjectKind ? 'model' : 'inferred',
-    identityFactors: givenFactors.length ? givenFactors : inferIdentityFactors(question),
-    objective,
-    outputForm: isOutputForm(outputFormRaw) ? outputFormRaw : null,
-    usage: null, // 铁律：模型不能替人决定用途
-    proposedUsage: isUsageScope(usageRaw) ? usageRaw : null,
-    constraints: cleanStringList(src.constraints),
-  };
-}
 
 /** 合规硬拒（§1.4 能力边界）：对外出证 + 个体对象 = 个体核查出证，直接不做。
  *  这条在可行性裁决之前判定——它是「不做」，不是「做不了」，不能被数据条件推翻。 */
@@ -345,23 +278,20 @@ export function inferOutputForm(draft: Pick<IntentDraft, 'objective' | 'subjectK
   return 'ranking';
 }
 
-/** 判定草稿是否已澄清，并把缺的变成问题。
+/** 判定草稿能不能进下一段；不能时给出**唯一还需要人回答**的那个问题。
  *
- *  **只问一件事：要回答什么。** 粒度与形态都是技术判断，由系统推断并回显；
- *  用途取决于策略——设了缺省就不问（自报来源），没设缺省就必须问。
+ *  草稿里只有两样东西可能「只有人知道」：粒度与用途。粒度已由推断给出、目标就是原话，
+ *  所以这里最多只剩一问：用途，且只在部署方策略明确「不设缺省」时问（ask 档）。
+ *  其余情形一律放行——澄清卡不是流程装饰，开口问的时候必须有推不出来的东西。
  *
- *  这里曾经问「这次判断的对象是什么粒度？」，那是错的。用户说「选哪个小区」
- *  已经表达了地区粒度，只是没说「我要按地区分析」这句元话；再让他从
- *  「个人/企业/地区/事件/其他」里挑一个，等于要求他用系统的内部字段重述需求。
- *  判断标准不是「这个问题重不重要」，而是「它能不能从原话推出来」——
- *  推得出来的事，不该拿来拦住整条链路。 */
+ *  这里曾经问过「这次判断的对象是什么粒度？」，那是错的：用户说「选哪个小区」
+ *  已经表达了地区粒度，再让他从「个人/企业/地区/事件/其他」里挑一个，等于要求他
+ *  用系统的内部字段重述需求。判断标准不是「这个问题重不重要」，而是「它能不能从原话推出来」。 */
 export function assessIntent(draft: IntentDraft, policy: IntentPolicy = FALLBACK_INTENT_POLICY): IntentAssessment {
-  // 粒度由原话推断后再判合规：以「草稿里没这个字段」为由跳过 §1.4，等于留了一道后门。
-  // 且取**更严**的一侧：模型判成地区、原话却有单体线索时（「这个城市里张三的涉诉」），
-  // 不能因为模型松就放过。误伤一条聚合统计的代价，远小于放过一条个体核查。
+  // 合规判定重算一次推断并取**更严**的一侧：草稿的粒度可能被人换措辞重问过，
+  // 而原话里若有单体线索（「这个城市里张三的涉诉」），不能因为草稿写着「地区」就放过。
   const inferredKind = inferSubjectKind(draft.raw, draft.objective);
-  const kind: SubjectKind =
-    draft.subjectKind === 'person' || inferredKind === 'person' ? 'person' : (draft.subjectKind ?? inferredKind);
+  const kind: SubjectKind = draft.subjectKind === 'person' || inferredKind === 'person' ? 'person' : draft.subjectKind;
   // 合规判定用生效用途：设了缺省时，个人对象在提问之前就该被拒——
   // 若等到人「确认用途」才判，系统会先陪他走完一轮问答再拒绝，多此一举且误导。
   // 没设缺省时无从判定，必须先问出用途再判。
@@ -371,17 +301,6 @@ export function assessIntent(draft: IntentDraft, policy: IntentPolicy = FALLBACK
 
   const questions: ClarifyQuestion[] = [];
 
-  if (!draft.objective) {
-    questions.push({
-      field: 'objective',
-      ask: '用一句话说明这次要回答什么问题？',
-      why: '目标不清就无法判断数据够不够用，也无法在事后核对结论是否越界。',
-    });
-  }
-
-  // outputForm 不再提问：那是技术判断（由 inferOutputForm 推定并标注来源），
-  // 让用户先选「排名还是判定」等于把需求分析推回给他。
-  //
   // usage 只在「策略没给缺省」时问：既然部署方选择不设缺省，就必须由人逐次指定，
   // 不能由代码临时猜一个补上——那等于绕过策略。
   if (!draft.usage && policy.defaultUsage === null) {
@@ -397,73 +316,49 @@ export function assessIntent(draft: IntentDraft, policy: IntentPolicy = FALLBACK
 }
 
 /** 把人的回答回填进草稿。取值非法即报错，不做最近似匹配——
- *  在意图层猜一个相近值，等于替用户改需求。 */
+ *  在意图层猜一个相近值，等于替用户改需求。
+ *  **只接受 usage**：其余字段都是推断产物，客户端改它不会生效——而「界面显示 A、
+ *  实际按 B 判」比直接拒绝更糟，所以宁可报错，也不假装收下。 */
 export function applyClarifyAnswers(
   draft: IntentDraft,
   answers: ClarifyAnswer[],
 ): { ok: true; draft: IntentDraft } | { ok: false; reason: string } {
-  const next: IntentDraft = { ...draft, identityFactors: [...draft.identityFactors], constraints: [...draft.constraints] };
+  const next: IntentDraft = { ...draft };
   for (const ans of answers) {
     const first = ans.values.find((v) => typeof v === 'string' && v.trim() !== '')?.trim();
-    switch (ans.field) {
-      case 'subjectKind':
-        if (!isSubjectKind(first)) return { ok: false, reason: `subjectKind 取值非法：${String(first)}` };
-        if (next.subjectKind !== first) next.identityFactors = []; // 换粒度后旧因子不再适用
-        next.subjectKind = first;
-        break;
-      case 'identityFactors':
-        next.identityFactors = ans.values.map((v) => String(v).trim()).filter((v) => v !== '').slice(0, 6);
-        break;
-      case 'objective': {
-        const obj = cleanString(first, 300);
-        if (!obj) return { ok: false, reason: 'objective 不能为空' };
-        next.objective = obj;
-        break;
-      }
-      case 'outputForm':
-        if (!isOutputForm(first)) return { ok: false, reason: `outputForm 取值非法：${String(first)}` };
-        next.outputForm = first;
-        break;
-      case 'usage':
-        // 只有走到这里（人明确作答）才允许写入 usage。
-        if (!isUsageScope(first)) return { ok: false, reason: `usage 取值非法：${String(first)}` };
-        next.usage = first;
-        break;
-      default:
-        return { ok: false, reason: `未知的待澄清字段：${String((ans as { field?: unknown }).field)}` };
+    if (ans.field !== 'usage') {
+      return { ok: false, reason: `该字段不再由人指定：${String((ans as { field?: unknown }).field)}` };
     }
+    // 只有走到这里（人明确作答）才允许写入 usage。
+    if (!isUsageScope(first)) return { ok: false, reason: `usage 取值非法：${String(first)}` };
+    next.usage = first;
   }
   return { ok: true, draft: next };
 }
 
 /** 草稿 → 正式意图规格。
- *  硬性字段（对象粒度、目标、用途）缺了就是调用方的错，抛错而不是静默补——那会制造「已澄清」的假象。
  *  用途可由策略缺省，但**必须留下来源标记**：事后被追问「谁定的用途」，答不上来就等于默认值黑箱。 */
 export function toIntentSpec(draft: IntentDraft, id: string, policy: IntentPolicy = FALLBACK_INTENT_POLICY): IntentSpec {
   const usage = draft.usage ?? policy.defaultUsage;
-  // 粒度不再有「缺」这个状态：推得出来就用，推不出来落 other。它缺席过一回，
-  // 结果是拿一道无意义的选择题拦住整条链路。
-  const kind = draft.subjectKind ?? inferSubjectKind(draft.raw, draft.objective);
-  if (!draft.objective || !usage) {
-    throw new Error('意图未澄清，不得转为 IntentSpec');
+  if (!usage) {
+    throw new Error('意图未澄清（用途未定），不得转为 IntentSpec');
   }
+  const inferredKind = inferSubjectKind(draft.raw, draft.objective);
+  const kind: SubjectKind = draft.subjectKind === 'person' || inferredKind === 'person' ? 'person' : draft.subjectKind;
   return {
     id,
     raw: draft.raw,
     subject: { kind, identityFactors: draft.identityFactors },
-    subjectKindSource: draft.subjectKindSource ?? (draft.subjectKind ? 'model' : 'inferred'),
     objective: draft.objective,
-    outputForm: draft.outputForm ?? inferOutputForm(draft),
-    outputFormSource: draft.outputForm ? 'model' : 'inferred',
+    outputForm: inferOutputForm({ objective: draft.objective, subjectKind: kind }),
     usage,
     usageSource: draft.usage ? 'human' : 'default',
     usagePolicyId: draft.usage ? undefined : policy.id,
-    constraints: draft.constraints,
   };
 }
 
 /** 一句话复述意图，供界面回显「系统理解成了什么」。
- *  用户看不到这句复述就没法发现理解偏差，反问也就只是走形式。 */
+ *  用户看不到这句复述就没法发现理解偏差——尤其粒度与形态都是推断来的。 */
 export function describeIntent(intent: IntentSpec): string {
   const subject = SUBJECT_KIND_LABELS[intent.subject.kind].label;
   const form = OUTPUT_FORM_LABELS[intent.outputForm].label;
@@ -472,11 +367,8 @@ export function describeIntent(intent: IntentSpec): string {
   // 因为缺省值随配置变，只写「默认」答不出「按哪套策略的默认」。
   const usageNote =
     intent.usageSource === 'default' ? `（未指定，按策略 ${intent.usagePolicyId ?? 'unknown'} 取缺省）` : '';
-  const formNote = intent.outputFormSource === 'inferred' ? '（系统推定）' : '';
-  // 粒度是推定来的就必须说：它决定合规边界，人看到「对象：地区（系统推定）」才知道可以纠正。
-  const kindNote = intent.subjectKindSource === 'inferred' ? '（系统推定）' : '';
   const factors = intent.subject.identityFactors.length ? `（标识：${intent.subject.identityFactors.join(' / ')}）` : '';
-  return `对象：${subject}${kindNote}${factors} ｜ 结论：${form}${formNote} ｜ 用途：${usage}${usageNote} ｜ 目标：${intent.objective}`;
+  return `对象：${subject}（按原话推断）${factors} ｜ 结论：${form}（按目标推定） ｜ 用途：${usage}${usageNote} ｜ 目标：${intent.objective}`;
 }
 
 // ───────────────────────────── 段 3：算法规格校验 ─────────────────────────────

@@ -29,7 +29,6 @@ const intent = (over: Partial<IntentSpec> = {}): IntentSpec => ({
   objective: '判断哪个地区的进出口生意更好做',
   outputForm: 'ranking',
   usage: 'internal-decision',
-  constraints: [],
   ...over,
 });
 

@@ -19,7 +19,7 @@ import {
 } from '@barbican/shared';
 import { chatComplete, matchMockFixture, resolveLlm, type MockFixtureKey } from './llm';
 import type { LlmOverride } from './llm-config';
-import { extractJsonObject } from './intent';
+import { extractJsonObject } from './json';
 
 export const SPEC_SYSTEM_PROMPT = [
   '你是算法规格设计器。把已确认的需求翻译成与编程语言无关的算法规格，只输出 JSON，不要解释、不要 markdown 围栏。',
@@ -187,7 +187,6 @@ export async function generateSpec(
   const userPrompt = [
     `用户原话：${intent.raw}`,
     `已确认意图：对象=${intent.subject.kind}${intent.subject.identityFactors.length ? `（标识：${intent.subject.identityFactors.join('/')}）` : ''}；结论形态=${intent.outputForm}；用途=${intent.usage}；目标=${intent.objective}`,
-    `约束：${intent.constraints.length ? intent.constraints.join('；') : '（无）'}`,
     '可用数据（仅表结构与字段语义，无数据行）：',
     'users(id, name, city, created_at)；gov_resources(resource_name, provider, region, open_type_desc, update_frequency, data_volume, field_list)',
     ...(verdictBlock ? ['', verdictBlock, ''] : []),

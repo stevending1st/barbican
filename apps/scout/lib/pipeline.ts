@@ -12,7 +12,7 @@ import { randomUUID } from 'node:crypto';
 import {
   applyClarifyAnswers,
   assessIntent,
-  CLARIFY_FIELD_LABELS,
+  buildIntentDraft,
   describeIntent,
   renderSpecForPrompt,
   renderVerdictForPrompt,
@@ -30,7 +30,6 @@ import type { LlmOverride } from './llm-config';
 import { SYSTEM_PROMPT, buildUserPrompt, buildRetryPrompt } from './prompt';
 import { reviewCode } from './ast-review';
 import { signAndDeliver } from './sign-deliver';
-import { extractIntent } from './intent';
 import { generateSpec } from './spec';
 import { runFeasibility } from './feasibility';
 
@@ -105,11 +104,10 @@ export async function runPipeline(
   log(`本次生成配置：provider=${llm.provider}（${PROVIDER_SOURCE_LABELS[llm.providerSource]}） ${modeDesc}`);
 
   // ---- 段 1：意图 ----
-  // 每轮都重新抽取、再叠加人的回答。不做「草稿回传」：客户端回传的 usage 无法证明是人确认的，
-  // 而 usage 是这条链路上唯一必须由人负责的字段。
-  const extraction = await extractIntent(question, override);
-  if (!extraction.ok) log(`意图抽取失败（降级为全部待澄清）：${extraction.reason}`);
-  let draft = extraction.draft;
+  // 不调模型：粒度、标识、目标都能从原话确定性推出（见 shared/intent.ts），
+  // 让模型再复述一遍只会引入「同一句话两个答案」的分叉。
+  // 人的回答只叠加 usage —— 其余字段客户端给了也不收，它们不是人能定的事。
+  let draft = buildIntentDraft(question);
   if (options?.answers?.length) {
     const applied = applyClarifyAnswers(draft, options.answers);
     if (!applied.ok) return { ok: false, stage: 'intent', reason: applied.reason };
@@ -128,12 +126,11 @@ export async function runPipeline(
     return { ok: false, stage: 'compliance', reason: assessment.rejection.detail, rule: assessment.rejection.rule };
   }
   if (!assessment.complete) {
-    const fields = assessment.questions.map((q) => CLARIFY_FIELD_LABELS[q.field]).join('、');
     log(`需求未澄清，反问 ${assessment.questions.length} 项：${assessment.questions.map((q) => q.field).join(', ')}`);
     return {
       ok: false,
       stage: 'clarify',
-      reason: `需求尚未澄清，需先确认${fields}`,
+      reason: '需求尚未澄清，需先确认用途',
       clarify: { draft, questions: assessment.questions, policy },
     };
   }

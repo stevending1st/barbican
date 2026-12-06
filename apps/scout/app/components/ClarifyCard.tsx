@@ -1,21 +1,21 @@
 'use client';
 
-/** 澄清卡（FR-601 的界面落点）：「用对话框确认需求」到底长什么样。
+/** 澄清卡（FR-601 的界面落点）：「用对话框确认需求」只剩一种情形。
  *
- *  三条设计取舍：
+ *  粒度、结论形态、目标都是系统按原话推断的，不再占用选择题；用途按部署方策略取缺省。
+ *  所以这张卡当前**只在策略为 `ask`（不设缺省用途）时出现**，且只问一栏：用途。
+ *  这不是「澄清流程缩水」，是把流程留给真正推不出来的那一件事——用途决定合规边界与
+ *  责任归属，只有人知道；而「你要按地区还是按个人分析」，系统比用户更清楚该怎么判。
+ *
+ *  三条不变的取舍：
  *  1. 每个问题都带 why。不给理由的反问会被随手点掉，等于没有确认。
- *  2. **只问只有用户知道的事**：对象粒度、要回答什么。结论形态是技术判断（系统推定）；
- *     用途取决于部署方策略——设了缺省就不问但必须显示，没设缺省就必须问。
- *  3. 顶部回显「系统目前理解成什么」，含缺省值的来源。用户看不见这句话，
- *     就没法发现理解偏差；缺省值不标来源，就会被误认成系统认定他要出证。
- *
- *  卡上不出现任何硬编码的缺省用途：文案全部来自后端下发的 policy。
- *  否则配置把口径改成「常规」，界面仍写「最严」——配置生效了，人看到的却是另一套。
+ *  2. 顶部回显「系统目前理解成什么」，含缺省值的来源。用户看不见这句，就发现不了偏差。
+ *  3. 卡上不出现任何硬编码的缺省用途：文案全部来自后端下发的 policy。
+ *     否则配置把口径改成「常规」，界面仍写「最严」——配置生效了，人看到的却是另一套。
  */
 import { useState } from 'react';
-import { Alert, Button, Checkbox, Input, Radio, Typography } from 'antd';
+import { Alert, Button, Radio, Typography } from 'antd';
 import {
-  OUTPUT_FORM_LABELS,
   SUBJECT_KIND_LABELS,
   USAGE_SCOPE_LABELS,
   type ClarifyAnswer,
@@ -45,12 +45,11 @@ export interface ClarifyCardProps {
   onSubmit: (answers: ClarifyAnswer[]) => void;
 }
 
-/** 草稿 → 一句人话。空字段不显示，避免「对象：未定」这种噪音。 */
+/** 草稿 → 一句人话。这一栏的目的不是复述需求，而是让人看见**系统替你定了什么**。 */
 function summarizeDraft(draft: IntentDraft, policy: ClarifyPolicy): string {
   const parts: string[] = [];
-  if (draft.subjectKind) parts.push(`对象 ${SUBJECT_KIND_LABELS[draft.subjectKind].label}`);
+  if (draft.subjectKind) parts.push(`对象 ${SUBJECT_KIND_LABELS[draft.subjectKind].label}（按原话推断）`);
   if (draft.identityFactors.length) parts.push(`标识 ${draft.identityFactors.join('/')}`);
-  if (draft.outputForm) parts.push(`结论 ${OUTPUT_FORM_LABELS[draft.outputForm].label}（系统推定）`);
   if (draft.objective) parts.push(`目标「${draft.objective}」`);
   if (parts.length === 0) return '（尚未形成任何理解）';
   // 缺省用途恒定显示，且标明来源——这一项不上问答，但必须在人眼前，
@@ -62,24 +61,16 @@ function summarizeDraft(draft: IntentDraft, policy: ClarifyPolicy): string {
 }
 
 export function ClarifyCard({ draft, questions, policy, initial, disabled, onSubmit }: ClarifyCardProps): React.ReactElement {
-  const initialValue = (field: string): string[] =>
-    initial?.find((a) => a.field === field)?.values ?? [];
-
   const [single, setSingle] = useState<Record<string, string>>(() => {
     const seed: Record<string, string> = {};
     for (const q of questions) {
-      if (q.field === 'identityFactors') continue;
-      const v = initialValue(q.field)[0];
+      const v = initial?.find((a) => a.field === q.field)?.values[0];
       if (v) seed[q.field] = v;
     }
     return seed;
   });
-  const [multi, setMulti] = useState<Record<string, string[]>>(() => ({ identityFactors: initialValue('identityFactors') }));
-  const [objective, setObjective] = useState<string>(() => initialValue('objective')[0] ?? draft.objective ?? '');
 
-  const valueOf = (field: string): string[] =>
-    field === 'objective' ? (objective.trim() ? [objective.trim()] : []) : field === 'identityFactors' ? (multi[field] ?? []) : single[field] ? [single[field]] : [];
-
+  const valueOf = (field: string): string[] => (single[field] ? [single[field]] : []);
   const ready = questions.every((q) => valueOf(q.field).length > 0);
 
   const submit = (): void => {
@@ -93,7 +84,7 @@ export function ClarifyCard({ draft, questions, policy, initial, disabled, onSub
   return (
     <div>
       <div style={{ marginBottom: 8 }}>
-        <Text strong>需要先确认几件事</Text>
+        <Text strong>需要先确认一件事</Text>
       </div>
       {policy.warning && (
         <Alert type="warning" showIcon banner style={{ marginBottom: 10 }} message={policy.warning} />
@@ -117,46 +108,19 @@ export function ClarifyCard({ draft, questions, policy, initial, disabled, onSub
             {i + 1}. {q.ask}
           </div>
           <div style={{ fontSize: 12, color: 'var(--text-secondary, #8c8c8c)', marginBottom: 6 }}>{q.why}</div>
-          {q.field === 'objective' ? (
-            <Input.TextArea
-              value={objective}
-              onChange={(e) => setObjective(e.target.value)}
-              autoSize={{ minRows: 1, maxRows: 3 }}
-              maxLength={200}
-              disabled={disabled}
-              placeholder="例如：判断某地区进出口规模在各省中的位置"
-            />
-          ) : q.field === 'identityFactors' ? (
-            <Checkbox.Group
-              value={multi.identityFactors ?? []}
-              onChange={(v) => setMulti((prev) => ({ ...prev, identityFactors: v as string[] }))}
-              disabled={disabled}
-              style={{ display: 'flex', flexDirection: 'column', gap: 4 }}
-              options={(q.options ?? []).map((o) => ({
-                value: o.value,
-                label: (
-                  <span style={{ fontSize: 13 }}>
-                    {o.label}
-                    {o.hint && <Text type="secondary" style={{ fontSize: 12, marginLeft: 6 }}>{o.hint}</Text>}
-                  </span>
-                ),
-              }))}
-            />
-          ) : (
-            <Radio.Group
-              value={single[q.field]}
-              onChange={(e) => setSingle((prev) => ({ ...prev, [q.field]: e.target.value as string }))}
-              disabled={disabled}
-              style={{ display: 'flex', flexDirection: 'column', gap: 4 }}
-            >
-              {(q.options ?? []).map((o) => (
-                <Radio key={o.value} value={o.value}>
-                  <span style={{ fontSize: 13 }}>{o.label}</span>
-                  {o.hint && <Text type="secondary" style={{ fontSize: 12, marginLeft: 6 }}>{o.hint}</Text>}
-                </Radio>
-              ))}
-            </Radio.Group>
-          )}
+          <Radio.Group
+            value={single[q.field]}
+            onChange={(e) => setSingle((prev) => ({ ...prev, [q.field]: e.target.value as string }))}
+            disabled={disabled}
+            style={{ display: 'flex', flexDirection: 'column', gap: 4 }}
+          >
+            {(q.options ?? []).map((o) => (
+              <Radio key={o.value} value={o.value}>
+                <span style={{ fontSize: 13 }}>{o.label}</span>
+                {o.hint && <Text type="secondary" style={{ fontSize: 12, marginLeft: 6 }}>{o.hint}</Text>}
+              </Radio>
+            ))}
+          </Radio.Group>
         </div>
       ))}
       <Button type="primary" size="small" disabled={!ready || disabled} onClick={submit}>
@@ -164,13 +128,13 @@ export function ClarifyCard({ draft, questions, policy, initial, disabled, onSub
       </Button>
       {!ready && (
         <Text type="secondary" style={{ fontSize: 12, marginLeft: 8 }}>
-          答完全部问题后即可继续
+          选定后即可继续
         </Text>
       )}
       <div style={{ fontSize: 12, color: 'var(--text-secondary, #8c8c8c)', marginTop: 10 }}>
         {policy.defaultUsage
-          ? `结论形态由系统按目标推定，用途按「${USAGE_SCOPE_LABELS[policy.defaultUsage].label}」评估——两项都不占用你的选择题。缺省口径会写进本轮记录，事后可查；需要改时再改，改动本身留痕。`
-          : '结论形态由系统按目标推定；用途需由你指定（当前策略不设缺省）。缺省口径写进记录后即成为本轮的合规前提，因此不替你决定。'}
+          ? `结论形态与判断对象都由系统按原话推定，用途按「${USAGE_SCOPE_LABELS[policy.defaultUsage].label}」评估——都不占用你的选择题。缺省口径会写进本轮记录，事后可查。`
+          : '判断对象与结论形态由系统按原话推定；用途需由你指定（当前策略不设缺省）。它决定本轮的合规前提，因此不替你决定。'}
       </div>
     </div>
   );

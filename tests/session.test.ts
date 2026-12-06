@@ -63,7 +63,6 @@ const intent: IntentSpec = {
   objective: '核查配额执行',
   outputForm: 'ranking',
   usage: 'internal-decision',
-  constraints: [],
 };
 
 const specFixture: AlgorithmSpec = {

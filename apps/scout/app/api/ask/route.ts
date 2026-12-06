@@ -13,7 +13,9 @@ import type { ClarifyAnswer } from '@barbican/shared';
 /** 澄清回答的边界校验（FR-601）：只接受已知字段名与字符串数组，形态不对就 400。
  *  取值是否合法由 shared 层的 applyClarifyAnswers 判定——那层知道每个字段的合法域，
  *  路由层重复一份枚举只会漂移。 */
-const CLARIFY_FIELDS = ['subjectKind', 'identityFactors', 'objective', 'outputForm', 'usage'] as const;
+// 只有用途允许由人回答：粒度/形态是推断产物，客户端回传其它字段一律拒（400），
+// 不做「收下但不生效」——那会让界面显示 A、实际按 B 判，比报错更误导。
+const CLARIFY_FIELDS = ['usage'] as const;
 
 function parseClarifyAnswers(raw: unknown): { ok: true; answers?: ClarifyAnswer[] } | { ok: false; reason: string } {
   if (raw === undefined || raw === null) return { ok: true };

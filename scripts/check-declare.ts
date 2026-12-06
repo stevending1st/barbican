@@ -60,7 +60,6 @@ async function main(): Promise<number> {
     objective: question,
     outputForm: 'ranking',
     usage: 'internal-decision',
-    constraints: [],
   };
 
   const declaration = await declarePlanSet(question);

@@ -29,20 +29,21 @@ export type UsageScope = (typeof USAGE_SCOPES)[number];
 /** 判断对象引用：粒度 + 可接受的身份因子（如 idCard + name），空表示无需个体标识。 */
 export interface SubjectRef {
   kind: SubjectKind;
-  /** 可接受的身份因子名，用于第 3 段校验数据是否具备关联主键。 */
+  /** 原话里提到的关联键（身份证/手机号/信用代码…），只写进算法规格供人审阅用。
+   *  它**不参与**可行性裁决与任何拦截：目录元数据里没有个体级行，拿一个用户声明的
+   *  键去判「数据够不够」只会造出有依据的假象。 */
   identityFactors: string[];
 }
 
-/** 段 1 产物：把自然语言需求结构化。字段缺失即视为需求未澄清，不得进入下一段。 */
+/** 段 1 产物：把自然语言需求结构化。
+ *  粒度、形态都是按原话推断的（见 shared/intent.ts 的 inferSubjectKind / inferOutputForm），
+ *  用途只能由人给或由部署方策略给——这个字段决定合规边界，不许推断。 */
 export interface IntentSpec {
   id: string;
   /** 原始表述，留档用（用户原话，不作解析依据）。 */
   raw: string;
   subject: SubjectRef;
-  /** subject.kind 的来源：model=模型抽取；inferred=模型未给，系统按原话线索推断。
-   *  粒度直接决定合规边界（个人 → §1.4 硬拒），所以必须能回答「这个判定是谁做的」。 */
-  subjectKindSource?: 'model' | 'inferred';
-  /** 目标：要回答什么问题。允许自然语言，但必须可与 outputForm 对应。 */
+  /** 目标：要回答什么问题。等于用户原话——不做改写，改写会引入用户没说的分析维度。 */
   objective: string;
   outputForm: OutputForm;
   usage: UsageScope;
@@ -53,10 +54,6 @@ export interface IntentSpec {
   /** 缺省用途来自哪套策略（如 strict / balanced）。仅 usageSource='default' 时有值：
    *  策略是可改的配置，不记 id 就无法回答「当时按什么口径判的」。 */
   usagePolicyId?: string;
-  /** outputForm 的来源：model=模型给出；inferred=模型未给，系统按目标推定。 */
-  outputFormSource?: 'model' | 'inferred';
-  /** 用户明示的约束（时间窗、地区、口径等）。 */
-  constraints: string[];
 }
 
 // ───────────────────────────── 段 2：可行性裁决 ─────────────────────────────
