@@ -83,6 +83,7 @@ export const SCHEMA_NOTES = [
   'crawl_status: 抓取状态',
   '',
   '选表指引：问用户/城市/注册时间 → users；问政务数据资源/提供方/开放类型/字段清单 → gov_resources 或 gov_fields。',
+  '角色推断：用户自述身份（如出口商/外贸企业/物流公司）时，先映射到相关资源主题——出口商 → 海关通关/船舶进出港/企业年报/企业信用/市场主体；物流公司 → 船舶定位/运输车辆/危废联单；投资机构 → 企业年报/股东出资/信用评价。用 resource_name LIKE 参数化匹配主题关键词，再用 JOIN ... ON r.source_code = f.source_code 关联字段清单，只取业务列（resource_name / provider / region / open_type_desc / data_volume / field_count / 字段清单摘要）。',
   '技术编码列（source_code / resource_id / raw_json_file）含长数字串，出口脱敏规则会改写其中的手机号样式子串；如需展示资源身份请用 resource_name / provider 等业务列，不要 SELECT 编码列。',
   `所有表查询必须带 LIMIT 或聚合以控制结果集（上限 ${LIMITS.maxResultRows} 行）；gov_resources.description 是长文本，避免 SELECT *，只取需要的列，防止出口体积超限（上限 ${LIMITS.maxResultBytes / 1024} KB）。`,
 ].join('\n');

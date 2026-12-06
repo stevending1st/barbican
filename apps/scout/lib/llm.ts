@@ -44,6 +44,17 @@ const MOCK_FIXTURES: { keywords: RegExp; code: string }[] = [
       'export default rows;',
     ].join('\n'),
   },
+  // 角色推断夹具（出口商）：主题关键词参数化匹配 + 关联字段清单，生成资源地图。
+  // 排在通用政务夹具之前，避免被更宽的规则抢先命中。
+  {
+    keywords: /出口商|外贸|出口|进口|跨境|海关/,
+    code: [
+      `import { db } from '@barbican/cap';`,
+      `const themes = ['%海关%', '%船舶%', '%企业年报%', '%信用%', '%市场主体%'];`,
+      `const rows = await db.query('SELECT r.resource_name, r.provider, r.region, r.open_type_desc, r.data_volume, r.field_count, substr(f.field_list_cn, 1, 120) AS key_fields FROM gov_resources r JOIN gov_fields f ON r.source_code = f.source_code WHERE r.resource_name LIKE ? OR r.resource_name LIKE ? OR r.resource_name LIKE ? OR r.resource_name LIKE ? OR r.resource_name LIKE ? ORDER BY r.data_volume DESC LIMIT 20', themes);`,
+      'export default rows;',
+    ].join('\n'),
+  },
   // 政务目录夹具：查询 gov_resources / gov_fields（排在 users 聚合夹具之前，避免"数量/统计"等词误命中）。
   {
     keywords: /政务|资源目录|数据源|提供方|开放类型|字段清单|gov_|gov资源/,

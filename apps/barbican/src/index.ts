@@ -23,6 +23,7 @@ import { resolveRepoRoot } from '@barbican/shared/node';
 import { createDbBridge } from './db.js';
 import { createSandboxRunner } from './sandbox.js';
 import { sanitizeRows, sanitizeText } from './sanitize.js';
+import { applyPrivacy, loadSalt } from './privacy.js';
 
 const log = (...args: unknown[]) => console.log('[瓮城]', ...args);
 
@@ -65,6 +66,11 @@ async function main(): Promise<void> {
   const db = createDbBridge(dbPath);
   log(`数据库就绪（只读）: ${dbPath}`);
 
+  // FR-307：假名盐进程级加载一次；未配置时随机生成（重启即换盐，假名不可跨会话关联）。
+  const saltPath = process.env[ENV_KEYS.pseudonymSaltPath];
+  const salt = loadSalt(saltPath ? path.resolve(repoRoot, saltPath) : undefined);
+  log(saltPath ? `假名化盐已加载: ${saltPath}` : '假名化盐：进程内随机（重启失效）');
+
   const runner = await createSandboxRunner(db);
   await runner.warmUp(); // PRD 6.1 预热：提前完成 WASM/context 冷启动
   log('沙箱预热完成（Wasm 进程级复用 · 每任务新建 context）');
@@ -90,10 +96,15 @@ async function main(): Promise<void> {
       if (!result.ok) {
         outcome = { taskId, ok: false, code: result.code, message: sanitizeText(result.message), domain: 'barbican' };
       } else {
-        // FR-305：落盘前脱敏；FR-304：脱敏后在唯一出口校验总量（防多次 query 拼接绕过）。
-        const rows = sanitizeRows(result.rows);
-        enforceOutputLimits(rows);
-        outcome = { taskId, ok: true, rows };
+        // 出口链顺序：正则脱敏（FR-305）→ 不可逆假名化 + k-匿名（FR-307）→ 总量校验（FR-304）。
+        // 假名化在脱敏后：先抹去手机号/身份证原文，避免敏感原值进入 HMAC 输入。
+        const sanitized = sanitizeRows(result.rows);
+        const privacy = applyPrivacy(sanitized, { salt });
+        if (privacy.pseudonymizedColumns > 0 || privacy.suppressedRows > 0) {
+          log(`不可逆处理：假名化 ${privacy.pseudonymizedColumns} 列，k-匿名抑制 ${privacy.suppressedRows} 行`);
+        }
+        enforceOutputLimits(privacy.rows);
+        outcome = { taskId, ok: true, rows: privacy.rows };
       }
     } catch (err) {
       // 单任务失败对主进程零影响（PRD 非功能需求）；兜住文件读写与出口限额异常。

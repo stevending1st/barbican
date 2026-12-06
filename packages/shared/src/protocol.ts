@@ -74,6 +74,8 @@ export const ENV_KEYS = {
   gatePublicKeyPath: 'GATE_PUBLIC_KEY_PATH',
   /** 域 3 SQLite 数据库文件路径（只读连接目标；未设置时默认仓库根 demo.db）。 */
   barbicanDbPath: 'BARBICAN_DB_PATH',
+  /** 域 3 假名化 HMAC 盐文件路径（FR-307；仅内网可读，未设置时进程内随机）。 */
+  pseudonymSaltPath: 'PSEUDONYM_SALT_PATH',
   /** 域 1 LLM 接入（FR-103）：provider 选择（mock 默认 / openai 兼容端点），均经环境变量注入。 */
   llmProvider: 'LLM_PROVIDER',
   llmApiKey: 'LLM_API_KEY',

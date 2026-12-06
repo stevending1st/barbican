@@ -9,7 +9,7 @@
   },
   "scripts": {
     "build": "pnpm --filter @barbican/shared build && pnpm -r build",
-    "test": "pnpm --filter @barbican/barbican exec tsx ../../tests/ast-review.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/sanitize.test.ts",
+    "test": "pnpm --filter @barbican/barbican exec tsx ../../tests/ast-review.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/sanitize.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/privacy.test.ts",
     "gen-keys": "node scripts/gen-keys.mjs",
     "seed-demo": "node scripts/seed-demo-db.mjs",
     "dev:scout": "pnpm --filter @barbican/scout dev",
