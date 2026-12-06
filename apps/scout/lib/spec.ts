@@ -52,31 +52,32 @@ interface SpecTemplate {
 /** 每个夹具一份模板，outputSchema 与该夹具代码的实际输出列一一对应。 */
 const MOCK_SPECS: Record<MockFixtureKey, SpecTemplate> = {
   'export-analysis': {
+    // 本规格只描述「已确认方案怎么取数」。「哪个方案能落地、缺什么」由段 2 裁决给出，
+    // 不再写进规格——那份结论有一处实现（平台规则），规格再抄一遍就又多一个会漂的副本。
     steps: [
       { order: 1, action: '按资源名筛出目标领域的数据资源', target: 'gov_resources.resource_name', note: '领域判定只认资源名，不用描述长文本' },
-      { order: 2, action: '把每类业务指标拆成必需的字段证据组（组内任一字段命中即可，组间必须齐备）', target: 'gov_fields.field_list' },
-      { order: 3, action: '按地区聚合，统计每个方案各组字段的命中数与资源总量', target: 'gov_resources' },
-      { order: 4, action: '逐地区判定方案是否可落地，并选出字段命中最多的一份核心资源', target: '方案 × 地区' },
-      { order: 5, action: '按可落地比例与覆盖广度排序，输出方案卡', target: '结果集' },
+      { order: 2, action: '用已确认方案的证据字段过滤出能支撑该指标的资源', target: 'gov_fields.field_list', note: '证据字段：金额 / 进出口 / 总额 / 货值' },
+      { order: 3, action: '按地区聚合，统计每个地区含证据字段的资源数与目录登记的数据量合计', target: 'gov_resources' },
+      { order: 4, action: '逐地区选出字段命中最多的一份主推资源（同分取数据量大者）', target: '地区 × 资源' },
+      { order: 5, action: '按证据资源数降序输出地区清单，最多 20 个地区', target: '结果集' },
     ],
     rules: [
-      { when: '某方案的全部字段组在同一地区均有资源命中', then: '该方案在该地区记为可落地', else: '在缺口列写明缺哪一组字段', basis: '字段清单是「这份数据能算什么」的唯一直接证据' },
-      { when: '方案需要月度趋势，而核心资源的更新频率为每年或不定期', then: '记为缺口「高频更新数据」', basis: '年度数据无法支撑月度趋势，结论不成立' },
+      { when: '某资源的字段清单命中任一证据字段', then: '该资源计入所在地区的证据资源数', basis: '字段清单是「这份数据含该指标」的唯一直接证据' },
+      { when: '同一地区有多份资源命中证据字段', then: '取字段命中数最多、数据量最大的作为主推资源', else: '主推数据记为「无」', basis: '字段覆盖相当时，数据量大的资源优先申请，取数成本更低' },
     ],
     outputSchema: [
-      { name: '方案', type: 'string', description: '分析方案名称' },
-      { name: '可落地', type: 'string', description: '可落地的地区数 / 有该类数据的地区数' },
-      { name: '最佳地区', type: 'string', description: '该方案证据最完整的地区' },
-      { name: '核心数据', type: 'string', description: '需要先去申请的那份资源名' },
-      { name: '开放类型', type: 'string', description: '该资源的开放类型（决定要不要申请）' },
-      { name: '更新频率', type: 'string', description: '该资源的更新频率（决定能否做趋势）' },
-      { name: '能算出', type: 'string', description: '拿到该数据后能得出的业务结论' },
-      { name: '缺口', type: 'string', description: '还缺哪些字段或时效条件' },
+      { name: '地区', type: 'string', description: '资源所在地区' },
+      { name: '证据资源数', type: 'number', description: '该地区含证据字段的资源份数（数据可得性的直接度量）' },
+      { name: '数据量合计', type: 'number', description: '这些资源在目录中登记的数据量总和（条）' },
+      { name: '主推数据', type: 'string', description: '该地区优先申请的那份资源名' },
+      { name: '开放类型', type: 'string', description: '该资源的开放类型（决定要不要申请授权）' },
+      { name: '更新频率', type: 'string', description: '该资源的更新频率（决定能否做趋势结论）' },
     ],
     caveats: [
       '统计口径是资源目录的条目与字段声明，不是业务数据本身：它能说明「数据可不可得」，不能说明「业务事实是什么」。',
-      '受限开放资源需申请授权后才可用于计算；未申请时相关方案记为不可落地，不代表该地区没有这类业务。',
+      '受限开放资源需申请授权后才可用于计算；本表的「证据资源数」包含受限开放资源，实际可算量会小于此数。',
       '字段清单只能证明资源「可能含」某指标，不能证明其口径与你需要的口径一致，取数后仍需核对定义。',
+      '数据量合计取自目录登记值，未经实际清点核对。',
     ],
   },
   'city-stats': {

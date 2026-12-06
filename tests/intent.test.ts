@@ -126,7 +126,13 @@ void (async () => {
   if (exported.spec) {
     const cols = exported.spec.outputSchema.map((f) => f.name);
     // 规格必须与夹具代码实际产出的列一致，否则演示里会出现「规格写 A、代码算 B」。
-    check('规格输出列与方案矩阵夹具一致', ['方案', '可落地', '最佳地区', '核心数据', '缺口'].every((c) => cols.includes(c)), cols.join(','));
+    check(
+      '规格输出列与逐地区交付夹具一致',
+      ['地区', '证据资源数', '数据量合计', '主推数据', '开放类型', '更新频率'].every((c) => cols.includes(c)),
+      cols.join(','),
+    );
+    // 矩阵判定已收归平台裁决（FR-602）：规格里若再出现「可落地」，说明生成代码又自己算了一遍。
+    check('规格不再自带可落地判定', !cols.includes('可落地') && !cols.includes('方案'), cols.join(','));
     check('规格至少一条判定规则', exported.spec.rules.length >= 1);
     check('规格边界声明非空', exported.spec.caveats.length >= 2);
     check('边界声明写明口径限制', exported.spec.caveats.some((c) => c.includes('目录')));

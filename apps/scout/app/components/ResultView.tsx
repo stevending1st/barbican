@@ -5,7 +5,7 @@
  *  失败 → 红色 Alert（FR-404：标题「瓮城拦截」、展示拦截域，文案将错误码映射为
  *  用户可懂表述，不暴露内部实现细节）。 */
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Alert, Empty, Segmented, Table, Tag } from 'antd';
+import { Alert, Empty, Segmented, Table } from 'antd';
 import * as echarts from 'echarts';
 import { DOMAIN_LABELS, type DbRow, type TaskFailure, type TaskOutcome, type TaskSuccess } from '@barbican/shared';
 import { useTheme } from './ThemeProvider';
@@ -34,7 +34,7 @@ function inferChart(rows: DbRow[]): ChartSpec {
       k !== yKey &&
       (TIME_KEY_RE.test(k) || (typeof rows[0][k] === 'string' && DATE_VALUE_RE.test(String(rows[0][k])))),
   );
-  const xKey = timeKey ?? (keys.length === 2 ? keys.find((k) => k !== yKey) : undefined);
+  const xKey = timeKey ?? keys.find((k) => k !== yKey && rows.every((r) => typeof r[k] === 'string'));
   if (!xKey) return { kind: 'table' };
   return {
     kind: timeKey ? 'line' : 'bar',
@@ -93,119 +93,6 @@ function DataTable({ rows }: { rows: DbRow[] }) {
   );
 }
 
-// ---- 分析方案视图：把「能算什么 / 用什么算 / 缺什么」渲染成卡片，而不是丢一张表给用户 ----
-
-/** 方案矩阵的行结构（与提示词约定一致：行含「方案」「能算出」即视为方案视图）。 */
-type PlanRow = {
-  方案: string;
-  可落地: string;
-  最佳地区: string;
-  核心数据: string;
-  开放类型: string;
-  更新频率: string;
-  能算出: string;
-  缺口: string;
-};
-
-function isPlanRows(rows: DbRow[]): boolean {
-  return rows.length > 0 && '方案' in rows[0] && '能算出' in rows[0];
-}
-
-/** 「11/12」→ 1；分母为 0（该领域无数据）→ 0。 */
-function planRatio(v: unknown): number {
-  const m = /^(\d+)\/(\d+)$/.exec(String(v ?? ''));
-  if (!m) return 0;
-  const denom = Number(m[2]);
-  return denom === 0 ? 0 : Number(m[1]) / denom;
-}
-
-function planTag(ratio: number, gap: string): { color: string; text: string } {
-  if (ratio >= 0.8 && gap === '无') return { color: 'success', text: '可直接落地' };
-  if (ratio >= 0.4) return { color: 'processing', text: '部分地区可算' };
-  if (ratio > 0) return { color: 'warning', text: '仅个别地区可算' };
-  return { color: 'default', text: '暂不可算' };
-}
-
-function PlanView({ rows }: { rows: DbRow[] }) {
-  const plans = rows as unknown as PlanRow[];
-  const ready = plans.filter((p) => planRatio(p.可落地) >= 0.8 && p.缺口 === '无').length;
-  const blocked = plans.filter((p) => p.缺口 !== '无').length;
-  // 结论行：哪个地区能支撑的方案最多——把 6 行卡片收敛成一句话，避免用户自己数。
-  const regionCount: Record<string, number> = {};
-  plans.forEach((p) => {
-    if (p.最佳地区 && p.最佳地区 !== '无') regionCount[p.最佳地区] = (regionCount[p.最佳地区] ?? 0) + 1;
-  });
-  const topRegion = Object.entries(regionCount).sort((a, b) => b[1] - a[1])[0];
-  return (
-    <div>
-      <div style={{ fontSize: 13, marginBottom: 6 }}>
-        <b>{plans.length}</b> 个分析方案 · <b>{ready}</b> 个数据已齐备可直接算 · <b>{blocked}</b> 个存在缺口
-      </div>
-      {topRegion && (
-        <div style={{ fontSize: 12, color: 'var(--editor-token-comment)', marginBottom: 12 }}>
-          数据最齐备的是 <b>{topRegion[0]}</b>，可支撑 {topRegion[1]}/{plans.length} 个方案。
-        </div>
-      )}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))', gap: 12 }}>
-        {plans.map((p, i) => {
-          const ratio = planRatio(p.可落地);
-          const tag = planTag(ratio, p.缺口);
-          const meta = [p.最佳地区, p.开放类型, p.更新频率].filter((v) => v && v !== '无');
-          return (
-            <div
-              key={i}
-              style={{
-                border: '1px solid var(--border-soft)',
-                borderRadius: 8,
-                padding: '12px 14px',
-                background: 'var(--bg-page)',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 6,
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <span
-                  style={{
-                    flex: '0 0 auto',
-                    width: 20,
-                    height: 20,
-                    borderRadius: '50%',
-                    background: 'var(--editor-header-bg)',
-                    color: 'var(--editor-fg)',
-                    fontSize: 12,
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                  }}
-                >
-                  {i + 1}
-                </span>
-                <span style={{ fontWeight: 600, flex: 1, fontSize: 14 }}>{p.方案}</span>
-                <Tag color={tag.color} style={{ margin: 0 }}>
-                  {tag.text}
-                </Tag>
-              </div>
-              <div style={{ fontSize: 13 }}>{p.能算出}</div>
-              <div style={{ fontSize: 12, color: 'var(--editor-token-comment)' }}>
-                核心数据：{p.核心数据 || '—'}
-              </div>
-              {meta.length > 0 && (
-                <div style={{ fontSize: 12, color: 'var(--editor-token-comment)' }}>
-                  {meta.join(' · ')} · 覆盖 {String(p.可落地)} 地区
-                </div>
-              )}
-              {p.缺口 !== '无' && (
-                <div style={{ fontSize: 12, color: '#d46b08' }}>缺口：{p.缺口}</div>
-              )}
-            </div>
-          );
-        })}
-      </div>
-    </div>
-  );
-}
-
 /** FR-404：错误码映射为用户可懂表述，不暴露内部实现细节。 */
 const FRIENDLY_MESSAGES: Record<string, string> = {
   EXEC_TIMEOUT: '任务执行超时，已自动终止',
@@ -237,28 +124,23 @@ function FailureAlert({ failure }: { failure: TaskFailure }) {
 
 function SuccessView({ success }: { success: TaskSuccess }) {
   const rows = success.rows;
-  const planMode = useMemo(() => isPlanRows(rows), [rows]);
-  const [view, setView] = useState<'plan' | 'chart' | 'table'>(planMode ? 'plan' : 'chart');
+  const [view, setView] = useState<'chart' | 'table'>('chart');
   // rows 随消息一次性写入 state，引用稳定 → useMemo 保证 spec 稳定，图表不反复重建。
   const spec = useMemo(() => inferChart(rows), [rows]);
   if (rows.length === 0) return <Empty description="查询结果为空" />;
   const canChart = spec.kind !== 'table';
-  const options = planMode ? ['方案', '表格'] : ['图表', '表格'];
-  const current = view === 'plan' ? '方案' : view === 'chart' ? '图表' : '表格';
   return (
     <div>
-      {(planMode || canChart) && (
+      {canChart && (
         <Segmented
           size="small"
-          options={options}
-          value={current}
-          onChange={(v) => setView(v === '方案' ? 'plan' : v === '表格' ? 'table' : 'chart')}
+          options={['图表', '表格']}
+          value={view === 'chart' ? '图表' : '表格'}
+          onChange={(v) => setView(v === '表格' ? 'table' : 'chart')}
           style={{ marginBottom: 12 }}
         />
       )}
-      {planMode && view === 'plan' ? (
-        <PlanView rows={rows} />
-      ) : canChart && view === 'chart' ? (
+      {canChart && view === 'chart' ? (
         <EChart spec={spec} />
       ) : (
         <DataTable rows={rows} />
