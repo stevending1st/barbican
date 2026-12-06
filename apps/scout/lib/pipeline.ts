@@ -62,8 +62,9 @@ export type PipelineResult =
   | { ok: false; stage: 'clarify'; reason: string; clarify: ClarifyRequest }
   /** 命中 §1.4 能力边界：继续提问解决不了，必须改用途或放弃。 */
   | { ok: false; stage: 'compliance'; reason: string; rule: string }
-  /** 可行性裁决为不可行：**不生成代码**。带裁决本体回去，界面要能说清「哪一条算不出来、缺什么」。 */
-  | { ok: false; stage: 'feasibility'; reason: string; verdict: FeasibilityVerdict }
+  /** 可行性裁决为不可行：**不生成代码**。带裁决本体回去，界面要能说清「哪一条算不出来、缺什么」。
+   *  intent 一并带回：这一轮没有 taskId，会话留痕只能靠它还原「当时按什么理解判的不可行」。 */
+  | { ok: false; stage: 'feasibility'; reason: string; verdict: FeasibilityVerdict; intent?: IntentSpec }
   | { ok: false; stage: FailureStage; reason: string; code?: string };
 
 const MAX_QUESTION_LENGTH = 2000;
@@ -152,7 +153,7 @@ export async function runPipeline(
     ].filter(Boolean);
     const reason = why.length ? `已判定不可行：${why.slice(0, 2).join('；')}` : '已判定不可行：现有数据不足以支撑该结论';
     log(`${reason}（不生成代码）`);
-    return { ok: false, stage: 'feasibility', reason, verdict };
+    return { ok: false, stage: 'feasibility', reason, verdict, intent };
   }
 
   // ---- 段 3：算法规格 ----

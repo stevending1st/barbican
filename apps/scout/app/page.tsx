@@ -31,7 +31,8 @@ const { Title, Text } = Typography;
 /** 会话（服务端 data/sessions.db）：一次「新建对话」= 一条会话，会话内有若干轮问答。
  *  列表只带统计（轮次/状态/时间），详情才有每轮代码与结果。
  *  前端本地定义形状，不复用 lib/session-store（该模块依赖原生数据库驱动，不能进客户端包）。 */
-type RecordStatus = 'pending' | 'done' | 'failed';
+/** pending=已投递未回填；done=执行完成；failed=执行被拦；blocked=判定不可行，未投递。 */
+type RecordStatus = 'pending' | 'done' | 'failed' | 'blocked';
 
 interface ConversationSummary {
   id: string;
@@ -57,6 +58,10 @@ interface ConversationTurn {
   outcome: TaskOutcome | null;
   /** 该轮生效的算法规格（回放时用它的 caveats 还原边界声明）。 */
   spec?: { caveats?: string[] } | null;
+  /** 该轮的可行性裁决（段2）。老记录与未做裁决的轮次为空。 */
+  verdict?: FeasibilityVerdict | null;
+  /** 状态 blocked 时的理由原文。 */
+  reason?: string | null;
 }
 
 interface ConversationDetail {
@@ -69,6 +74,7 @@ interface ConversationDetail {
 const STATUS_LABELS: Record<RecordStatus, { text: string; color: string }> = {
   done: { text: '已完成', color: 'success' },
   failed: { text: '被拦截', color: 'error' },
+  blocked: { text: '判为不可行', color: 'warning' },
   pending: { text: '未完成', color: 'default' },
 };
 
@@ -176,13 +182,18 @@ export default function Home() {
       const next: ChatItem[] = [];
       for (const r of conv.records) {
         next.push({ key: keyRef.current++, role: 'user', text: r.question });
+        // 判为不可行的轮次没有投递、没有结果可等——显示裁决与当时给的理由，
+        // 而不是「该轮未取到执行结果」。两者在库里是不同状态，界面上不能糊成一句。
+        const blocked = r.status === 'blocked';
         next.push({
           key: keyRef.current++,
           role: 'system',
           outcome: r.outcome ?? undefined,
           caveats: r.spec?.caveats ?? [],
-          text: r.outcome ? undefined : '（该轮未取到执行结果，可能已超时）',
-          timedOut: !r.outcome,
+          verdict: r.verdict ?? undefined,
+          infeasible: blocked ? { reason: r.reason ?? '已判定不可行' } : undefined,
+          text: blocked ? undefined : r.outcome ? undefined : '（该轮未取到执行结果，可能已超时）',
+          timedOut: !blocked && !r.outcome,
         });
       }
       setItems(next);
@@ -190,15 +201,22 @@ export default function Home() {
       setConversationTitle(conv.title);
       setPendingAnswers([]); // 回放是只读的：不带入任何未提交的澄清答案
       const last = conv.records[conv.records.length - 1];
-      setCodeView(last ? { state: 'success', code: last.code, taskId: last.taskId } : { state: 'empty' });
+      // 判为不可行的轮次没有代码：中间栏保持空态，否则会挂着一个空编辑器加一个查不到的 taskId。
+      setCodeView(
+        last && last.status !== 'blocked'
+          ? { state: 'success', code: last.code, taskId: last.taskId }
+          : { state: 'empty' },
+      );
       setPhase(
         !last
           ? { state: 'idle' }
-          : !last.outcome
-            ? { state: 'timeout' }
-            : last.outcome.ok
-              ? { state: 'done' }
-              : { state: 'blocked', domain: last.outcome.domain ?? 'barbican' },
+          : last.status === 'blocked'
+            ? { state: 'blocked', domain: 'scout' }
+            : !last.outcome
+              ? { state: 'timeout' }
+              : last.outcome.ok
+                ? { state: 'done' }
+                : { state: 'blocked', domain: last.outcome.domain ?? 'barbican' },
       );
       setHistoryOpen(false);
     } catch {

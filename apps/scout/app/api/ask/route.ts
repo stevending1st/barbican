@@ -6,7 +6,7 @@
  *  空串字段视为未设置（回落服务端 env）；本层只做边界校验，绝不记录密钥值。 */
 import { runPipeline } from '@/lib/pipeline';
 import { resolveLlm } from '@/lib/llm';
-import { ensureConversation, isConversationId, recordAsk } from '@/lib/session-store';
+import { ensureConversation, isConversationId, recordAsk, recordInfeasible } from '@/lib/session-store';
 import type { LlmOverride } from '@/lib/llm-config';
 import type { ClarifyAnswer } from '@barbican/shared';
 
@@ -95,7 +95,8 @@ export async function POST(req: Request): Promise<Response> {
     return Response.json({ ok: false, stage: 'request', reason: clarifyParsed.reason }, { status: 400 });
   }
   const result = await runPipeline(question, llmParsed.override, { answers: clarifyParsed.answers });
-  // 会话留痕：只记投递成功的轮次（被拦截/未澄清/生成失败没有 taskId，无法与结果关联）。
+  // 会话留痕：只记「产生了结论」的轮次——被审查拦截/未澄清/生成失败没有 taskId，
+  // 也无法与结果关联（这些在响应里已经如实说明，不伪造一条记录）。
   // 记录失败不影响响应——留痕是旁路，不是主链路。
   let activeConversationId: string | null = null;
   if (result.ok) {
@@ -109,6 +110,19 @@ export async function POST(req: Request): Promise<Response> {
       conversationId: activeConversationId,
       intent: result.intent,
       spec: result.spec,
+      verdict: result.verdict,
+    });
+  } else if (result.stage === 'feasibility') {
+    // 判为不可行是一个结论，不是一次失败：本轮没有 taskId，但它比任何执行记录都更
+    // 需要留档——事后被问「你们当时为什么说做不了」，答案必须查得到。
+    // 会话也要建：否则这条记录无归属，历史里看不到，等于没记。
+    activeConversationId = ensureConversation(question.trim(), conversationId);
+    recordInfeasible({
+      question: question.trim(),
+      conversationId: activeConversationId,
+      reason: result.reason,
+      verdict: result.verdict,
+      intent: result.intent,
     });
   }
   // conversationId 回传前端：前端据此续写同一会话，不必自己生成 id。

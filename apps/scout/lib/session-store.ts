@@ -17,7 +17,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { resolveRepoRoot } from '@barbican/shared/node';
-import type { AlgorithmSpec, IntentSpec, TaskOutcome } from '@barbican/shared';
+import type { AlgorithmSpec, FeasibilityVerdict, IntentSpec, TaskOutcome } from '@barbican/shared';
 
 const DB_RELATIVE_PATH = path.join('data', 'sessions.db');
 const MAX_CODE_BYTES = 64 * 1024; // 与城门投递上限同量级，防止异常代码撑爆库
@@ -45,6 +45,12 @@ CREATE TABLE IF NOT EXISTS chat_records (
   -- 「当时按什么理解执行的」——模型现在怎么理解不重要，当时怎么理解才重要。
   intent_json TEXT,
   spec_json TEXT,
+  -- FR-602：这一轮的可行性裁决。留档的意义是事后能回答「当时判的是可行还是不可行」——
+  -- 裁决是执行前的一个判断，判错了要在事后能查到，而不是只剩一份已经跑完的结果。
+  verdict_json TEXT,
+  -- 判定不可行时的理由原文（由裁决的 blockers/missing 拼成）。存原文而不是事后重拼：
+  -- 拼法一旦调整，重拼会让历史记录改口，而这条记录的用途恰恰是「当时是这么说的」。
+  reason TEXT,
   row_count INTEGER,
   error_domain TEXT,
   error_code TEXT,
@@ -68,8 +74,8 @@ function migrate(db: Database.Database): void {
   }
   db.exec('CREATE INDEX IF NOT EXISTS idx_chat_conversation ON chat_records (conversation_id, created_ms)');
 
-  // v3：意图与算法规格。缺列时写入会静默失败（no such column），所以必须显式补。
-  for (const col of ['intent_json', 'spec_json']) {
+  // v3：意图与算法规格；v4：可行性裁决。缺列时写入会静默失败（no such column），所以必须显式补。
+  for (const col of ['intent_json', 'spec_json', 'verdict_json', 'reason']) {
     if (!has(col)) {
       db.exec(`ALTER TABLE chat_records ADD COLUMN ${col} TEXT`);
       log(`已迁移：chat_records 增加 ${col} 列`);
@@ -95,7 +101,10 @@ function migrate(db: Database.Database): void {
 }
 
 export type CodeSource = 'llm' | 'mock' | 'edited';
-export type RecordStatus = 'pending' | 'done' | 'failed';
+/** pending=已投递未回填；done=执行完成；failed=执行被拦；blocked=判定不可行，未投递。
+ *  blocked 与 failed 必须分开：前者是「我们没让它跑」，后者是「跑起来被拒」，两者的
+ *  事后追问完全不同（一个问「为什么判不可行」，一个问「哪道闸拒的」）。 */
+export type RecordStatus = 'pending' | 'done' | 'failed' | 'blocked';
 
 export interface ChatRecordSummary {
   taskId: string;
@@ -116,6 +125,11 @@ export interface ChatRecordDetail extends ChatRecordSummary {
   intent: IntentSpec | null;
   /** 当时采用的算法规格（段3）。老记录为 null。 */
   spec: AlgorithmSpec | null;
+  /** 当时的可行性裁决（段2）。老记录与未做裁决的轮次为 null——
+   *  null 表示「没有记录」，不等于「判过可行」。 */
+  verdict: FeasibilityVerdict | null;
+  /** 状态 blocked 时的理由原文（其余为 null）。 */
+  reason: string | null;
 }
 
 /** 会话摘要：一次「新建对话」= 一条，列表页按最后活跃时间倒序。 */
@@ -148,7 +162,9 @@ export function isConversationId(value: unknown): value is string {
 /** 单例：dev 热重载会重复求值模块，用 globalThis 挂载避免反复打开同一文件。
  *  注意：持有者跨热重载存活，所以「结构版本」也要挂在它上面——否则本模块升级后
  *  连接仍是旧结构，migrate 永远不会补列（表现为写入静默失败：no such column）。 */
-const SCHEMA_VERSION = 3; // 2 = 会话分组；3 = 意图与算法规格留档
+const SCHEMA_VERSION = 4; // 2 = 会话分组；3 = 意图与算法规格；4 = 可行性裁决
+/** 仅供测试断言结构版本已前进；运行时代码不得依赖此值。 */
+export const SESSIONS_SCHEMA_VERSION_FOR_TEST = SCHEMA_VERSION;
 
 type DbHolder = { db: Database.Database | null; broken: boolean; version: number };
 const holder: DbHolder = ((globalThis as unknown as { __chatDb?: DbHolder }).__chatDb ??= {
@@ -174,7 +190,11 @@ function getDb(): Database.Database | null {
   }
   if (holder.broken) return null; // 打开失败后不再重试，避免每次请求都踩同一个坑
   try {
-    const file = path.join(resolveRepoRoot(), DB_RELATIVE_PATH);
+    // SESSIONS_DB_PATH 仅供测试指向临时库（默认落 data/sessions.db）：会话库是真实资产，
+    // 测试不该往里写记录——历史列表会多出一堆演示噪声，且测试之间互相污染。
+    const file = process.env.SESSIONS_DB_PATH
+      ? path.resolve(process.env.SESSIONS_DB_PATH)
+      : path.join(resolveRepoRoot(), DB_RELATIVE_PATH);
     const dir = path.dirname(file);
     if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
     const db = new Database(file);
@@ -260,6 +280,7 @@ export function recordAsk(input: {
   conversationId?: string | null;
   intent?: IntentSpec | null;
   spec?: AlgorithmSpec | null;
+  verdict?: FeasibilityVerdict | null;
 }): void {
   const db = getDb();
   if (!db) return;
@@ -267,8 +288,8 @@ export function recordAsk(input: {
     const now = Date.now();
     const code = input.code.length > MAX_CODE_BYTES ? input.code.slice(0, MAX_CODE_BYTES) : input.code;
     db.prepare(
-      `INSERT INTO chat_records (task_id, conversation_id, question, code, code_source, status, intent_json, spec_json, created_ms, created_at)
-       VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)
+      `INSERT INTO chat_records (task_id, conversation_id, question, code, code_source, status, intent_json, spec_json, verdict_json, created_ms, created_at)
+       VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)
        ON CONFLICT(task_id) DO NOTHING`,
     ).run(
       input.taskId,
@@ -278,6 +299,7 @@ export function recordAsk(input: {
       input.source,
       safeJson(input.intent),
       safeJson(input.spec),
+      safeJson(input.verdict),
       now,
       new Date(now).toISOString(),
     );
@@ -286,6 +308,47 @@ export function recordAsk(input: {
     }
   } catch (err) {
     log(`写入失败（taskId=${input.taskId}）：${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/** 判为不可行：本轮**没有投递**，所以没有真实 taskId，也永远不会有结果轮询。
+ *
+ *  为什么要单独记：这是被系统拦下的一个需求，恰恰是最需要留档的一类——事后追问
+ *  「你们当时为什么说做不了」若查不到，这套裁决就等于没有发生过。合成 taskId 加
+ *  `feas-` 前缀，明确它不对应任何执行；status=blocked 让回放与统计能和「执行被拦」
+ *  区分开，前端也不会为它开轮询。 */
+export function recordInfeasible(input: {
+  question: string;
+  conversationId?: string | null;
+  reason: string;
+  verdict: FeasibilityVerdict;
+  intent?: IntentSpec | null;
+}): string | null {
+  const db = getDb();
+  if (!db) return null;
+  const taskId = `feas-${randomUUID()}`;
+  try {
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO chat_records (task_id, conversation_id, question, code, code_source, status, intent_json, verdict_json, reason, created_ms, created_at)
+       VALUES (?, ?, ?, '', 'llm', 'blocked', ?, ?, ?, ?, ?)`,
+    ).run(
+      taskId,
+      input.conversationId ?? null,
+      input.question,
+      safeJson(input.intent),
+      safeJson(input.verdict),
+      input.reason.slice(0, 2000),
+      now,
+      new Date(now).toISOString(),
+    );
+    if (input.conversationId) {
+      db.prepare('UPDATE conversations SET updated_ms = ? WHERE id = ?').run(now, input.conversationId);
+    }
+    return taskId;
+  } catch (err) {
+    log(`写入失败（不可行轮次）：${err instanceof Error ? err.message : String(err)}`);
+    return null;
   }
 }
 
@@ -327,6 +390,8 @@ type RawRow = {
   outcome_json: string | null;
   intent_json?: string | null;
   spec_json?: string | null;
+  verdict_json?: string | null;
+  reason?: string | null;
   row_count: number | null;
   error_domain: string | null;
   error_code: string | null;
@@ -386,6 +451,8 @@ function toDetail(r: RawRow): ChatRecordDetail {
     outcome: parseJson<TaskOutcome>(r.outcome_json),
     intent: parseJson<IntentSpec>(r.intent_json),
     spec: parseJson<AlgorithmSpec>(r.spec_json),
+    verdict: parseJson<FeasibilityVerdict>(r.verdict_json),
+    reason: r.reason ?? null,
   };
 }
 
