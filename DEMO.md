@@ -17,12 +17,12 @@ PRD §6 八分钟演示脚本的操作映射。话术要点见 PRD 6.3；本文�
 
 | 终端 | 命令 | 角色与预期展示 |
 |---|---|---|
-| 左 · 外网斥候 | `LLM_PROVIDER=mock SCOUT_PRIVATE_KEY_PATH=keys/scout-private.pem pnpm dev:scout` | 打印生成代码 / AST 拦截；随后浏览器打开 http://localhost:3000（对话 UI + 状态面板） |
+| 左 · 外网斥候 | `LLM_PROVIDER=mock SCOUT_PRIVATE_KEY_PATH=keys/scout-private.pem pnpm dev:scout` | 打印生成代码 / AST 拦截；随后浏览器打开 http://localhost:3000（三栏 UI：左标题+状态 / 中代码编辑器 / 右对话） |
 | 中 · 网闸城门 | `GATE_PUBLIC_KEY_PATH=keys/gate-public.pem pnpm dev:gate` | 彩色摆渡日志（黄=过程、绿=摆渡完成、红=拦截） |
 | 右 · 内网瓮城 | `pnpm dev:barbican` | 沙箱执行 / 超时熔断 / 出口脱敏日志 |
 
 - `LLM_PROVIDER` 缺省即 `mock`（关键词夹具，无 API key 可独立演示）；真实 LLM 用 `LLM_PROVIDER=openai` + `LLM_API_KEY` + `LLM_MODEL`（+ 可选 `LLM_BASE_URL`，OpenAI 兼容端点——换 provider 零改码）。
-- 也可**运行时在网页 UI 切换**（免重启）：主页「⚙ 设置」→ 设置页填 provider / model / base URL / API key → 保存后回主页提问即生效。配置存于浏览器 localStorage、随每次提问发送；留空字段回落服务端 env；左屏终端日志打印「本次生成配置：provider=…（来源 UI 设置/环境变量/默认）」。API key 仅随请求发送、服务端不记录——但会明文存于本机浏览器，仅适用于本地演示。
+- 也可**运行时在网页 UI 切换**（免重启）：主页「模型设置」→ 设置页填 provider / model / base URL / API key → 保存后回主页提问即生效。配置存于浏览器 localStorage、随每次提问发送；留空字段回落服务端 env；左屏终端日志打印「本次生成配置：provider=…（来源 UI 设置/环境变量/默认）」。API key 仅随请求发送、服务端不记录——但会明文存于本机浏览器，仅适用于本地演示。
 - dev 命令为 tsx watch / next dev（源码级，便于彩排排障）；更稳的生产模式（先 `pnpm build`）：
   - gate：`GATE_PUBLIC_KEY_PATH=keys/gate-public.pem node apps/gate/dist/index.js`
   - barbican：`node apps/barbican/dist/index.js`
