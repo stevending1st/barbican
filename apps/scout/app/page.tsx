@@ -71,7 +71,10 @@ export default function Home() {
         const data = (await res.json()) as { found: boolean; outcome?: TaskOutcome };
         if (data.found && data.outcome) {
           patchItem(itemKey, { outcome: data.outcome });
-          setPhase(data.outcome.ok ? { state: 'done' } : { state: 'blocked', domain: 'barbican' });
+          // 拦截域由 outcome 携带（斥候审查在请求阶段返回；城门/瓮城在此回传），不再硬编码为瓮城。
+          setPhase(data.outcome.ok
+            ? { state: 'done' }
+            : { state: 'blocked', domain: data.outcome.domain ?? 'barbican' });
           return;
         }
       } catch {

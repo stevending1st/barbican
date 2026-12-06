@@ -98,6 +98,10 @@ const FRIENDLY_MESSAGES: Record<string, string> = {
   EXEC_TIMEOUT: '任务执行超时，已自动终止',
   RESULT_SET_LIMIT: '查询结果集超限，已拦截',
   OUTPUT_SIZE_LIMIT: '出口数据超限，已拦截',
+  GATE_SIZE_LIMIT: '投递物超出体积上限，已拦截',
+  GATE_SIGNATURE_INVALID: '投递物签名校验失败，已拦截',
+  GATE_CONTROL_CHAR: '投递物含非法字符，已拦截',
+  GATE_BAD_UTF8: '投递物编码不合法，已拦截',
   SANDBOX_ERROR: '代码未通过沙箱安全校验，已拦截',
   UNKNOWN: '任务处理异常，已拦截',
 };

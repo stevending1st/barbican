@@ -13,9 +13,11 @@ export const DOMAIN_LABELS: Record<DomainName, string> = {
   barbican: '瓮城',
 };
 
-/** 文件命名约定（FR-105 / FR-306）。 */
+/** 文件命名约定（FR-105 / FR-203 / FR-306）。 */
 export const taskFileName = (taskId: TaskId): string => `${taskId}.task.ts`;
 export const sigFileName = (taskId: TaskId): string => `${taskId}.sig`;
+/** 城门拦截凭证：校验失败时由域 2 写入 inbound，域 3 翻译成对外 error outcome（FR-404）。 */
+export const rejectFileName = (taskId: TaskId): string => `${taskId}.reject`;
 export const resultFileName = (taskId: TaskId): string => `${taskId}.json`;
 export const errorFileName = (taskId: TaskId): string => `${taskId}.error`;
 
@@ -26,15 +28,26 @@ export const DIRS = {
   results: 'tmp/results',
 } as const;
 
-/** 任务失败错误码：EXEC_TIMEOUT 为 FR-303 硬性要求，其余对应 FR-304 与沙箱异常。 */
+/** 任务失败错误码：EXEC_TIMEOUT 为 FR-303 硬性要求；GATE_* 对应城门三重校验失败（FR-203/404）。 */
 export const ERROR_CODES = {
   EXEC_TIMEOUT: 'EXEC_TIMEOUT',
   RESULT_SET_LIMIT: 'RESULT_SET_LIMIT',
   OUTPUT_SIZE_LIMIT: 'OUTPUT_SIZE_LIMIT',
+  GATE_SIZE_LIMIT: 'GATE_SIZE_LIMIT',
+  GATE_SIGNATURE_INVALID: 'GATE_SIGNATURE_INVALID',
+  GATE_CONTROL_CHAR: 'GATE_CONTROL_CHAR',
+  GATE_BAD_UTF8: 'GATE_BAD_UTF8',
   SANDBOX_ERROR: 'SANDBOX_ERROR',
   UNKNOWN: 'UNKNOWN',
 } as const;
 export type ErrorCode = (typeof ERROR_CODES)[keyof typeof ERROR_CODES];
+
+/** 城门拦截凭证载荷：域 2 写入 {taskId}.reject，域 3 读取后翻译为 domain:'gate' 的 TaskFailure。 */
+export interface GateReject {
+  taskId: TaskId;
+  code: ErrorCode;
+  reason: string;
+}
 
 /** 成功结果（FR-306：写入 tmp/results/{taskId}.json），rows 已脱敏（FR-305）。 */
 export interface TaskSuccess {

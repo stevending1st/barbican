@@ -1,13 +1,13 @@
 /** 城门常驻 worker（域 2 · 中立仲裁）：监听 tmp/outbound → 摆渡延迟 → 三重校验 → 单向摆渡。
  *  M3 范围：FR-201~205。任务文件由域 1 斥候（M4）写入，本进程只认 .task.ts + .sig 配对。
  *  摆渡单向不可逆：renameSync 移动 .task.ts 至 inbound，.sig 同步删除（FR-204）；
- *  任一校验失败即删除文件、绝不移摆（fail-closed）。
+ *  任一校验失败即删除文件、绝不移摆（fail-closed），并写 .reject 凭证供域 3 回传前端（FR-404）。
  *  .sig 契约：64 字节 Ed25519 签名的小写 hex（128 字符），M3 验签 / M4 签名共同遵守。 */
-import { mkdirSync, readFileSync, existsSync, renameSync, unlinkSync, statSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync, existsSync, renameSync, unlinkSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { createPublicKey, verify, type KeyObject } from 'node:crypto';
 import chokidar from 'chokidar';
-import { DIRS, ENV_KEYS, LIMITS, sigFileName } from '@barbican/shared';
+import { DIRS, ENV_KEYS, ERROR_CODES, LIMITS, sigFileName, rejectFileName, type ErrorCode } from '@barbican/shared';
 import { resolveRepoRoot } from '@barbican/shared/node';
 
 // ---- 彩色日志（FR-205）：拦截红 / 成功绿 / 过程黄；TTY 与 NO_COLOR 感知 ----
@@ -34,6 +34,17 @@ const removeIfExists = (p: string): void => {
   } catch {
     /* 不存在或已删除 */
   }
+};
+
+/** 城门拦截回传（FR-404）：fail-closed 删除投递物后，写 .reject 凭证到 inbound，
+ *  由域 3 翻译成 domain:'gate' 的 error outcome。凭证仅承载错误码与可读原因，不含数据行。 */
+const writeReject = (inboundDir: string, taskId: string, code: ErrorCode, reason: string): void => {
+  writeFileSync(
+    path.join(inboundDir, rejectFileName(taskId)),
+    JSON.stringify({ taskId, code, reason }),
+    'utf8',
+  );
+  log(paint.red, reason, '🔴');
 };
 
 /** .sig 配对等待：M4 斥候可能先写 .task.ts 后写 .sig；等待超时仍缺席按签名校验失败处理（fail-closed）。 */
@@ -109,18 +120,18 @@ async function main(): Promise<void> {
     await delay(LIMITS.ferryDelayMs);
     log(paint.yellow, '物理连接已断开', '🔌');
 
-    // FR-203 三重校验：体积 → 签名 → 内容；任一失败即删除文件、绝不移摆。
+    // FR-203 三重校验：体积 → 签名 → 内容；任一失败即删除文件、绝不移摆，并写 .reject 回传拦截事件。
     if (statSync(taskPath).size > LIMITS.maxTaskBytes) {
       removeIfExists(taskPath);
       removeIfExists(sigPath);
-      log(paint.red, '拦截: 超出体积上限', '🔴');
+      writeReject(inboundDir, taskId, ERROR_CODES.GATE_SIZE_LIMIT, '拦截: 超出体积上限');
       return;
     }
     const raw = readFileSync(taskPath);
     if (!verifySignature(raw, sig)) {
       removeIfExists(taskPath);
       removeIfExists(sigPath);
-      log(paint.red, '拦截: 签名校验失败', '🔴');
+      writeReject(inboundDir, taskId, ERROR_CODES.GATE_SIGNATURE_INVALID, '拦截: 签名校验失败');
       return;
     }
     const text = raw.toString('utf8');
@@ -129,7 +140,12 @@ async function main(): Promise<void> {
     if (badUtf8 || CONTROL_CHAR_RE.test(text)) {
       removeIfExists(taskPath);
       removeIfExists(sigPath);
-      log(paint.red, badUtf8 ? '拦截: 非法 UTF-8 内容' : '拦截: 含非法控制字符', '🔴');
+      writeReject(
+        inboundDir,
+        taskId,
+        badUtf8 ? ERROR_CODES.GATE_BAD_UTF8 : ERROR_CODES.GATE_CONTROL_CHAR,
+        badUtf8 ? '拦截: 非法 UTF-8 内容' : '拦截: 含非法控制字符',
+      );
       return;
     }
 

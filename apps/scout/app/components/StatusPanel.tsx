@@ -14,7 +14,7 @@ export type TaskPhase =
   | { state: 'gate' } // 已得 taskId，城门校验/摆渡中
   | { state: 'barbican' } // 轮询阶段，瓮城沙箱执行中
   | { state: 'done' } // 成功
-  | { state: 'blocked'; domain: DomainName } // 拦截：斥候审查 / 瓮城执行
+  | { state: 'blocked'; domain: DomainName } // 拦截：斥候审查 / 城门校验 / 瓮城审计
   | { state: 'timeout' }; // 前端轮询超时（任务可能仍在处理）
 
 type StepState = 'wait' | 'active' | 'done' | 'error';
@@ -50,9 +50,13 @@ function stepsFor(phase: TaskPhase): StepDef[] {
     case 'done':
       return [done('scout', '生成与审查通过'), done('gate', '摆渡完成'), done('barbican', '结果已回传')];
     case 'blocked':
-      return phase.domain === 'scout'
-        ? [errored('scout', '静态审查拦截'), wait('gate'), wait('barbican')]
-        : [done('scout', '生成与审查通过'), done('gate', '摆渡完成'), errored('barbican', '沙箱执行拦截')];
+      if (phase.domain === 'scout') {
+        return [errored('scout', '静态审查拦截'), wait('gate'), wait('barbican')];
+      }
+      if (phase.domain === 'gate') {
+        return [done('scout', '生成与审查通过'), errored('gate', '城门校验拦截'), wait('barbican')];
+      }
+      return [done('scout', '生成与审查通过'), done('gate', '摆渡完成'), errored('barbican', '沙箱执行拦截')];
     case 'timeout':
       return [done('scout', '生成与审查通过'), done('gate', '摆渡完成'), active('barbican', '仍在处理（前端已超时）')];
   }

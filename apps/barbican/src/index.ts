@@ -1,6 +1,7 @@
 /** 瓮城常驻 worker（域 3 · 可信执行）：监听 tmp/inbound → 沙箱执行 → 结果落盘 → 清理任务文件。
  *  范围：FR-301~304 + FR-306 结果通路；出口审计与脱敏（FR-305）已落地，见 sanitize.ts。
- *  任务文件由域 2 经 renameSync 原子摆渡而来（FR-204），'add' 事件即完整文件。 */
+ *  任务文件由域 2 经 renameSync 原子摆渡而来（FR-204），'add' 事件即完整文件；
+ *  城门校验失败的 .reject 凭证同落 inbound，本进程翻译成 domain:'gate' 的 error outcome（FR-404）。 */
 import { mkdirSync, readFileSync, writeFileSync, unlinkSync, existsSync } from 'node:fs';
 import path from 'node:path';
 import chokidar from 'chokidar';
@@ -8,8 +9,14 @@ import {
   DIRS,
   ENV_KEYS,
   ERROR_CODES,
+  LIMITS,
   resultFileName,
   errorFileName,
+  rejectFileName,
+  type DbRow,
+  type ErrorCode,
+  type GateReject,
+  type TaskFailure,
   type TaskOutcome,
 } from '@barbican/shared';
 import { resolveRepoRoot } from '@barbican/shared/node';
@@ -18,6 +25,27 @@ import { createSandboxRunner } from './sandbox.js';
 import { sanitizeRows, sanitizeText } from './sanitize.js';
 
 const log = (...args: unknown[]) => console.log('[瓮城]', ...args);
+
+/** FR-304 出口兜底：脱敏后、落盘前的最终结果集校验。
+ *  db.query 内的单次限制保护宿主内存；此处为唯一出口，防多次 query 拼接绕过总量上限。 */
+class OutputLimitError extends Error {
+  constructor(
+    readonly code: typeof ERROR_CODES.RESULT_SET_LIMIT | typeof ERROR_CODES.OUTPUT_SIZE_LIMIT,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+function enforceOutputLimits(rows: DbRow[]): void {
+  if (rows.length > LIMITS.maxResultRows) {
+    throw new OutputLimitError(ERROR_CODES.RESULT_SET_LIMIT, `结果集超过 ${LIMITS.maxResultRows} 行`);
+  }
+  // 体积必须在脱敏后测量：token 替换会改变字节数，出口量以真正落盘内容为准。
+  if (Buffer.byteLength(JSON.stringify(rows), 'utf8') > LIMITS.maxResultBytes) {
+    throw new OutputLimitError(ERROR_CODES.OUTPUT_SIZE_LIMIT, '出口数据超限');
+  }
+}
 
 async function main(): Promise<void> {
   const repoRoot = resolveRepoRoot();
@@ -41,6 +69,13 @@ async function main(): Promise<void> {
   await runner.warmUp(); // PRD 6.1 预热：提前完成 WASM/context 冷启动
   log('沙箱预热完成（Wasm 进程级复用 · 每任务新建 context）');
 
+  /** 唯一结果落盘点（FR-306）：成功 .json / 失败 .error，供域 1 结果端点读取。 */
+  const writeOutcome = (taskId: string, outcome: TaskOutcome): string => {
+    const outName = outcome.ok ? resultFileName(taskId) : errorFileName(taskId);
+    writeFileSync(path.join(resultsDir, outName), JSON.stringify(outcome, null, 2), 'utf8');
+    return outName;
+  };
+
   const processTask = async (taskPath: string): Promise<void> => {
     const base = path.basename(taskPath);
     if (!base.endsWith('.task.ts')) return; // 仅处理任务文件；.sig 是否随渡待 M3 确认（FR-204）
@@ -52,24 +87,28 @@ async function main(): Promise<void> {
     try {
       const code = readFileSync(taskPath, 'utf8');
       const result = await runner.runTask(code);
-      // FR-305：落盘前脱敏——行值与错误消息同一规则（插入点即唯一出口）。
-      outcome = result.ok
-        ? { taskId, ok: true, rows: sanitizeRows(result.rows) }
-        : { taskId, ok: false, code: result.code, message: sanitizeText(result.message), domain: 'barbican' };
+      if (!result.ok) {
+        outcome = { taskId, ok: false, code: result.code, message: sanitizeText(result.message), domain: 'barbican' };
+      } else {
+        // FR-305：落盘前脱敏；FR-304：脱敏后在唯一出口校验总量（防多次 query 拼接绕过）。
+        const rows = sanitizeRows(result.rows);
+        enforceOutputLimits(rows);
+        outcome = { taskId, ok: true, rows };
+      }
     } catch (err) {
-      // 单任务失败对主进程零影响（PRD 非功能需求）；此层仅兜住文件读写异常。
+      // 单任务失败对主进程零影响（PRD 非功能需求）；兜住文件读写与出口限额异常。
+      const code: ErrorCode = err instanceof OutputLimitError ? err.code : ERROR_CODES.UNKNOWN;
       outcome = {
         taskId,
         ok: false,
-        code: ERROR_CODES.UNKNOWN,
+        code,
         message: sanitizeText(err instanceof Error ? err.message : String(err)),
         domain: 'barbican',
       };
     }
 
     // FR-306：结果落盘（FR-305 脱敏已在 outcome 构造处接入）；随后删除任务文件（外网副本已由 gate renameSync 销毁）。
-    const outName = outcome.ok ? resultFileName(taskId) : errorFileName(taskId);
-    writeFileSync(path.join(resultsDir, outName), JSON.stringify(outcome, null, 2), 'utf8');
+    const outName = writeOutcome(taskId, outcome);
     try {
       unlinkSync(taskPath);
     } catch {
@@ -84,14 +123,45 @@ async function main(): Promise<void> {
     }
   };
 
+  /** 城门拦截凭证（FR-404）：不执行沙箱，直接翻译为 domain:'gate' 的 error outcome。 */
+  const processReject = (rejectPath: string): void => {
+    const base = path.basename(rejectPath);
+    const taskId = base.slice(0, -'.reject'.length);
+    let reject: Partial<GateReject> = {};
+    try {
+      reject = JSON.parse(readFileSync(rejectPath, 'utf8')) as Partial<GateReject>;
+    } catch {
+      log(`警告: 城门拦截凭证损坏: ${base}`);
+    }
+    const outcome: TaskFailure = {
+      taskId,
+      ok: false,
+      code: reject.code ?? ERROR_CODES.UNKNOWN,
+      message: sanitizeText(reject.reason ?? '城门校验拦截'),
+      domain: 'gate',
+    };
+    const outName = writeOutcome(taskId, outcome);
+    try {
+      unlinkSync(rejectPath);
+    } catch {
+      log(`警告: 拦截凭证已不存在或无法删除: ${base}`);
+    }
+    log(`任务 ${taskId} 被城门拦截（${outcome.code}: ${outcome.message}）→ tmp/results/${outName}`);
+  };
+
   // 任务串行处理：better-sqlite3 同步 + db 桥错误记录为单槽位，并发会互相污染；
   // 演示节奏亦为单文件逐个摆渡。
   let chain: Promise<void> = Promise.resolve();
   const watcher = chokidar.watch(inboundDir, { ignoreInitial: true, depth: 0 });
   watcher.on('add', (file) => {
-    chain = chain.then(() => processTask(file)).catch((err) => log('任务处理异常:', err));
+    const base = path.basename(file);
+    if (base.endsWith('.task.ts')) {
+      chain = chain.then(() => processTask(file)).catch((err) => log('任务处理异常:', err));
+    } else if (base.endsWith('.reject')) {
+      chain = chain.then(() => processReject(file)).catch((err) => log('任务处理异常:', err));
+    }
   });
-  log(`监听 inbound 任务: ${inboundDir}`);
+  log(`监听 inbound 任务/拦截凭证: ${inboundDir}`);
 
   const shutdown = () => {
     void watcher.close().then(() => {

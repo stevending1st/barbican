@@ -60,7 +60,13 @@ export function createDbBridge(dbPath: string): DbBridge {
     type BoundStmt = { all(...bindParameters: unknown[]): DbRow[] };
     let rows: DbRow[] = [];
     try {
+      // 可观测性补强：墙钟兜底无法打断同步宿主调用，至少在慢查询返回后留下告警（FR-303 已知边界）。
+      const t0 = Date.now();
       rows = (stmt as unknown as BoundStmt).all(...((params ?? []) as unknown[]));
+      const elapsed = Date.now() - t0;
+      if (elapsed >= LIMITS.execTimeoutMs / 5) {
+        console.warn(`[瓮城] 慢查询告警: ${elapsed}ms`);
+      }
     } catch (err) {
       fail('SANDBOX_ERROR', `${DB_MSG.execFailed}: ${err instanceof Error ? err.message : String(err)}`);
     }

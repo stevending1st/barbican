@@ -55,6 +55,9 @@ export async function createSandboxRunner(db: DbBridge): Promise<SandboxRunner> 
   });
 
   const execute = async (code: string): Promise<TaskRunOutcome> => {
+    // 任务开始即清空上次失败记录：guest 捕获 DB 错误后任务成功时，不能让错误码残留到下一任务。
+    db.takeLastError();
+
     // FR-303 墙钟兜底：防 runSandboxed 在极端情形下永不 settle。
     let wallClockTimer: ReturnType<typeof setTimeout> | undefined;
     const wallClock = new Promise<never>((_resolve, reject) => {
@@ -69,6 +72,8 @@ export async function createSandboxRunner(db: DbBridge): Promise<SandboxRunner> 
       ]);
 
       if (result.ok) {
+        // 成功路径亦清空：guest 可能 catch 掉 db.query 失败后仍正常返回，错误槽位不应跨任务存活。
+        db.takeLastError();
         // 任务代码约定（FR-103）：export default 结果数组；边界校验形态。
         if (!Array.isArray(result.data)) {
           return { ok: false, code: ERROR_CODES.SANDBOX_ERROR, message: '任务未返回结果数组（export default 须为 rows 数组）' };

@@ -176,7 +176,19 @@ export function CodePanel({ view }: { view: CodePanelView }) {
           </Text>
         </div>
       ) : (
-        <div style={{ flex: 1, minHeight: 0, display: 'flex', overflow: 'auto', background: 'var(--editor-bg)' }}>
+        <div
+          style={{
+            flex: 1,
+            minHeight: 0,
+            display: 'flex',
+            overflow: 'auto',
+            background: 'var(--editor-bg)',
+            // FR-402：静态审查失败时以红色边框标注代码区（原因条在头部下方）。
+            ...(view.state === 'blocked'
+              ? { border: '1px solid var(--editor-error-fg)', boxSizing: 'border-box' as const }
+              : {}),
+          }}
+        >
           <div
             style={{
               position: 'sticky',
