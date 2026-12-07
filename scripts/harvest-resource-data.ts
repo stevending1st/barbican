@@ -62,9 +62,10 @@ function ensureTables(db: Database.Database): void {
   `);
 }
 
-/** 拉取并解析一份资源的快照。返回 null 表示 HTTP 失败（不写入，留给重试）。 */
+/** 拉取并解析一份资源的快照。返回 null 表示网络/服务异常（不写入，留给重试）；
+ *  HTTP 404 是上游明确说「没有这张表」（如 / 开头的遗留编码源码），属终态 absent。 */
 async function fetchSnapshot(sourceCode: string): Promise<{
-  status: 'success' | 'empty' | 'parse_error';
+  status: 'success' | 'empty' | 'parse_error' | 'absent';
   title: string | null;
   header: string[] | null;
   rows: unknown[][] | null;
@@ -78,7 +79,10 @@ async function fetchSnapshot(sourceCode: string): Promise<{
   } catch {
     return null; // 网络失败：不算终态，可重试
   }
-  if (!res.ok) return null;
+  if (res.status === 404) {
+    return { status: 'absent', title: null, header: null, rows: null, dataCount: null, crawlTime: null };
+  }
+  if (!res.ok) return null; // 5xx/429 等：服务端临时问题，可重试
   let payload: unknown;
   try {
     payload = await res.json();
@@ -121,7 +125,7 @@ async function main(): Promise<void> {
   const db = new Database(DB_PATH);
   ensureTables(db);
 
-  const doneStatuses = args.retryFailed ? ['success', 'empty'] : ['success', 'empty', 'parse_error', 'http_error'];
+  const doneStatuses = args.retryFailed ? ['success', 'empty'] : ['success', 'empty', 'parse_error', 'absent'];
   const placeholders = doneStatuses.map(() => '?').join(',');
   const where = args.where ?? '1=1';
   const sql = `
@@ -150,7 +154,7 @@ async function main(): Promise<void> {
     if (rows) rows.forEach((r, i) => insertRow.run(code, i, JSON.stringify(r)));
   });
 
-  let done = 0, ok = 0, empty = 0, failed = 0;
+  let done = 0, ok = 0, empty = 0, absent = 0, failed = 0;
   const total = todo.length;
   const startedAt = Date.now();
   /** 有界并发收割：fetch 是异步的（并发受池深约束），入库是同步事务
@@ -182,18 +186,19 @@ async function main(): Promise<void> {
         );
         if (snap.status === 'success') ok += 1;
         else if (snap.status === 'empty') empty += 1;
+        else if (snap.status === 'absent') absent += 1;
         else failed += 1;
       }
       done += 1;
       if (done % 100 === 0 || done === total) {
         const rate = done / ((Date.now() - startedAt) / 1000);
-        console.log(`[${done}/${total}] 成功 ${ok} · 空 ${empty} · 失败 ${failed} · ${rate.toFixed(1)} 份/秒`);
+        console.log(`[${done}/${total}] 成功 ${ok} · 空 ${empty} · 上游无表 ${absent} · 失败 ${failed} · ${rate.toFixed(1)} 份/秒`);
       }
       if (args.delayMs > 0) await sleep(args.delayMs);
     }
   }
   await Promise.all(Array.from({ length: Math.min(args.concurrency, total) }, () => worker()));
-  console.log(`完成：成功 ${ok} · 空 ${empty} · 失败 ${failed}（失败可 --retry-failed 重跑，网络类失败本就未入库）`);
+  console.log(`完成：成功 ${ok} · 空 ${empty} · 上游无表 ${absent} · 失败 ${failed}（网络类失败未入库，重跑自动补扫）`);
   db.close();
   process.exit(failed > ok ? 1 : 0);
 }
