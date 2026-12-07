@@ -17,22 +17,23 @@ import path from 'node:path';
 const BASE_URL = 'https://hzdata.coze.site/api/tables/';
 // pnpm --filter exec 的 cwd 是包目录，必须按脚本位置锚定仓库根的 demo.db。
 const DB_PATH = process.env.DEMO_DB_PATH ?? path.resolve(__dirname, '..', 'demo.db');
-const DEFAULT_DELAY_MS = 250;
 
 interface Args {
   where?: string;
   limit?: number;
   delayMs: number;
+  concurrency: number;
   retryFailed: boolean;
 }
 
 function parseArgs(argv: string[]): Args {
-  const args: Args = { delayMs: DEFAULT_DELAY_MS, retryFailed: false };
+  const args: Args = { delayMs: 0, concurrency: 6, retryFailed: false };
   for (let i = 2; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--where') { args.where = argv[++i]; }
     else if (a === '--limit') { args.limit = Number(argv[++i]); }
     else if (a === '--delay') { args.delayMs = Number(argv[++i]); }
+    else if (a === '--concurrency') { args.concurrency = Math.max(1, Number(argv[++i]) || 6); }
     else if (a === '--retry-failed') { args.retryFailed = true; }
   }
   return args;
@@ -149,35 +150,50 @@ async function main(): Promise<void> {
     if (rows) rows.forEach((r, i) => insertRow.run(code, i, JSON.stringify(r)));
   });
 
-  let ok = 0, empty = 0, failed = 0;
-  for (let i = 0; i < todo.length; i += 1) {
-    const t = todo[i];
-    const snap = await fetchSnapshot(t.source_code);
-    if (snap === null) {
-      failed += 1;
-      console.log(`[${i + 1}/${todo.length}] HTTP/网络失败 ${t.source_code}`);
-    } else {
-      tx(
-        {
-          source_code: t.source_code,
-          title: snap.title ?? t.resource_name,
-          header_json: snap.header ? JSON.stringify(snap.header) : null,
-          row_count: snap.rows ? snap.rows.length : 0,
-          data_count: snap.dataCount,
-          crawl_time: snap.crawlTime,
-          fetched_at: new Date().toISOString(),
-          status: snap.status,
-        },
-        t.source_code,
-        snap.rows,
-      );
-      if (snap.status === 'success') { ok += 1; console.log(`[${i + 1}/${todo.length}] ✓ ${snap.rows!.length} 行 | ${snap.title ?? t.resource_name}`); }
-      else if (snap.status === 'empty') { empty += 1; console.log(`[${i + 1}/${todo.length}] 空 ${t.resource_name}`); }
-      else { failed += 1; console.log(`[${i + 1}/${todo.length}] 解析失败 ${t.source_code}`); }
+  let done = 0, ok = 0, empty = 0, failed = 0;
+  const total = todo.length;
+  const startedAt = Date.now();
+  /** 有界并发收割：fetch 是异步的（并发受池深约束），入库是同步事务
+   *  （better-sqlite3 在单事件循环上串行执行，多 worker 回调不会交叉写）。 */
+  let nextIdx = 0;
+  async function worker(): Promise<void> {
+    for (;;) {
+      const i = nextIdx;
+      nextIdx += 1;
+      if (i >= total) return;
+      const t = todo[i];
+      const snap = await fetchSnapshot(t.source_code);
+      if (snap === null) {
+        failed += 1;
+      } else {
+        tx(
+          {
+            source_code: t.source_code,
+            title: snap.title ?? t.resource_name,
+            header_json: snap.header ? JSON.stringify(snap.header) : null,
+            row_count: snap.rows ? snap.rows.length : 0,
+            data_count: snap.dataCount,
+            crawl_time: snap.crawlTime,
+            fetched_at: new Date().toISOString(),
+            status: snap.status,
+          },
+          t.source_code,
+          snap.rows,
+        );
+        if (snap.status === 'success') ok += 1;
+        else if (snap.status === 'empty') empty += 1;
+        else failed += 1;
+      }
+      done += 1;
+      if (done % 100 === 0 || done === total) {
+        const rate = done / ((Date.now() - startedAt) / 1000);
+        console.log(`[${done}/${total}] 成功 ${ok} · 空 ${empty} · 失败 ${failed} · ${rate.toFixed(1)} 份/秒`);
+      }
+      if (args.delayMs > 0) await sleep(args.delayMs);
     }
-    if (i < todo.length - 1) await sleep(args.delayMs);
   }
-  console.log(`完成：成功 ${ok} · 空 ${empty} · 失败 ${failed}`);
+  await Promise.all(Array.from({ length: Math.min(args.concurrency, total) }, () => worker()));
+  console.log(`完成：成功 ${ok} · 空 ${empty} · 失败 ${failed}（失败可 --retry-failed 重跑，网络类失败本就未入库）`);
   db.close();
   process.exit(failed > ok ? 1 : 0);
 }
