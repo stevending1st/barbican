@@ -171,7 +171,7 @@ function TryCallModal({
       cancelText="取消"
       confirmLoading={submitting}
       onOk={() => onSubmit(buildParams())}
-      destroyOnClose
+      destroyOnHidden
     >
       {inputs.length === 0 ? (
         <Text type="secondary">该函数没有声明入参，直接调用即可。</Text>

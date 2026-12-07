@@ -934,7 +934,7 @@ export default function Home() {
         cancelText="取消"
         confirmLoading={publishing}
         okButtonProps={{ disabled: !/^[a-z0-9][a-z0-9-]{1,63}$/.test(fnName.trim()) }}
-        destroyOnClose
+        destroyOnHidden
       >
         <div style={{ marginBottom: 12, fontSize: 12, color: 'var(--text-secondary)' }}>
           将按该方案重新生成规格与代码，通过审查后注册进瓮城；版本号由注册表分配。注册成功后可反复调用
