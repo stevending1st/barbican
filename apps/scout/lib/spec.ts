@@ -25,7 +25,7 @@ export const SPEC_SYSTEM_PROMPT = [
   '你是算法规格设计器。把已确认的需求翻译成与编程语言无关的算法规格，只输出 JSON，不要解释、不要 markdown 围栏。',
   '输出字段：',
   '{',
-  '  "inputs": [{ "name": "参数名", "type": "string|number|boolean", "required": true, "description": "说明",',
+  '  "inputs": [{ "name": "region", "type": "string|number|boolean", "required": true, "description": "地区名称（中文含义写在这里）",',
   '               "minimum": 1, "maximum": 20, "integer": true, "enum": ["降序", "升序"], "maxLength": 40 }],',
   '  "steps": [{ "order": 1, "action": "动词短语描述一步计算", "target": "作用对象（表/资源/中间量）" }],',
   '  "rules": [{ "when": "条件", "then": "结论", "else": "否则结论", "basis": "依据（口径、阈值来源）" }],',
@@ -40,6 +40,10 @@ export const SPEC_SYSTEM_PROMPT = [
   '5. 只要参数是数值，就必须写 minimum / maximum（能定整数就写 "integer": true）；取值可枚举的字符串参数写 "enum"。',
   '   区间由执行侧强制，写漏了就只能靠函数代码自己兜底——那样「契约说什么」和「代码做什么」会分叉。',
   '   约束只能写在对应类型上（string 不写 minimum，boolean 不写 enum），写错会导致规格被拒。',
+  '6. inputs 的 name 必须是合法标识符：以字母开头，只含英文字母、数字、下划线（如 region、year_from），',
+  '   禁止中文、空格、连字符。中文含义一律写进 description——参数名会被执行侧按标识符规则硬校验，',
+  '   中文名会在规格收口时被整份拒掉。',
+  '   outputSchema 的 name 不受此限（列名面向读者），但仍要与代码实际产出的列一致。',
 ].join('\n');
 
 interface SpecTemplate {
@@ -171,6 +175,16 @@ export interface SpecGeneration {
   reason?: string;
 }
 
+/** 把模型原始输出解析并收口为算法规格。失败原因原样带出——它是重试反馈与最终报错的共同来源。 */
+function parseSpec(raw: string, specId: string, intent: IntentSpec): SpecGeneration {
+  const parsed = extractJsonObject(raw);
+  if (!parsed) return { ok: false, spec: null, reason: '算法规格返回的不是合法 JSON' };
+  const normalized = normalizeAlgorithmSpec(parsed, { id: specId, intentId: intent.id });
+  if (!normalized.ok) return { ok: false, spec: null, reason: normalized.reason };
+  // 用途相关的边界声明由系统补写，不交给模型：漏写一句就是责任边界的一个洞。
+  return { ok: true, spec: { ...normalized.spec, caveats: [...usageCaveats(intent), ...normalized.spec.caveats] } };
+}
+
 /** 生成算法规格。id 由调用方给（与制品、审计同源），本函数不生成随机标识。 */
 export async function generateSpec(
   question: string,
@@ -183,6 +197,8 @@ export async function generateSpec(
   /** 段 1.5 数据侦察取回的相关条目（renderCatalogForPrompt）。规格的取数步骤要落在
    *  这些真实条目上——规格写「从假设存在的表里取」而库里没有，代码必然空跑。 */
   catalogBlock?: string,
+  /** 测试注入点：替换底层对话调用。默认走真实 LLM 链路。 */
+  chat: (systemPrompt: string, userPrompt: string) => Promise<string> = (s, u) => chatComplete(s, u, override),
 ): Promise<SpecGeneration> {
   const llm = resolveLlm(override);
   if (llm.provider === 'mock') return { ok: true, spec: mockSpec(question, intent, specId) };
@@ -201,13 +217,13 @@ export async function generateSpec(
   ].join('\n');
 
   try {
-    const raw = await chatComplete(SPEC_SYSTEM_PROMPT, userPrompt, override);
-    const parsed = extractJsonObject(raw);
-    if (!parsed) return { ok: false, spec: null, reason: '算法规格返回的不是合法 JSON' };
-    const normalized = normalizeAlgorithmSpec(parsed, { id: specId, intentId: intent.id });
-    if (!normalized.ok) return { ok: false, spec: null, reason: normalized.reason };
-    // 用途相关的边界声明由系统补写，不交给模型：漏写一句就是责任边界的一个洞。
-    return { ok: true, spec: { ...normalized.spec, caveats: [...usageCaveats(intent), ...normalized.spec.caveats] } };
+    const first = await chat(SPEC_SYSTEM_PROMPT, userPrompt);
+    const result = parseSpec(first, specId, intent);
+    if (result.ok) return result;
+    // 带失败原因重试一次。这不是静默修正：重试产物仍要过同一道 normalize 校验，
+    // 校验不过照样整份拒。经验上模型最常见且最易自纠的错误，就是把参数名写成中文。
+    const retryPrompt = `${userPrompt}\n\n上一次输出被拒，原因：${result.reason}。请针对该原因修正后，重新输出完整 JSON（不要只输出被拒的部分）。`;
+    return parseSpec(await chat(SPEC_SYSTEM_PROMPT, retryPrompt), specId, intent);
   } catch (err) {
     return { ok: false, spec: null, reason: err instanceof Error ? err.message : String(err) };
   }

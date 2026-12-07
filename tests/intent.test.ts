@@ -19,7 +19,7 @@ import {
   toIntentSpec,
   type IntentDraft,
 } from '@barbican/shared';
-import { generateSpec } from '../apps/scout/lib/spec.ts';
+import { generateSpec, SPEC_SYSTEM_PROMPT } from '../apps/scout/lib/spec.ts';
 
 let pass = 0;
 const failures: string[] = [];
@@ -231,6 +231,66 @@ void (async () => {
     '每条规格都声明「依据用户原话推导」',
     personSpec.ok && personSpec.spec!.caveats.some((c) => c.includes('用户原话')),
   );
+
+  // ───────────────────── 参数名防线：中文参数名 → 拒 → 带原因重试 ─────────────────────
+  // 真实事故：模型把参数名写成「地区名称 / 统计年份 / 排序方向 / 上榜品类数」，
+  // 被执行侧标识符规则整份拒掉。修复是双层：提示词明确标识符规则 + 失败带原因重试一次。
+  // 重试不是静默修正——重试产物仍要过同一道 normalize 校验。
+
+  const zhParamsSpec = JSON.stringify({
+    inputs: [
+      { name: '地区名称', type: 'string', required: true, description: '地区名称', maxLength: 20 },
+      { name: '统计年份', type: 'number', required: true, description: '统计年份', minimum: 2015, maximum: 2026, integer: true },
+      { name: '排序方向', type: 'string', required: true, description: '排序方向', enum: ['降序', '升序'] },
+      { name: '上榜品类数', type: 'number', required: true, description: '上榜品类数', minimum: 1, maximum: 20, integer: true },
+    ],
+    steps: [{ order: 1, action: '按地区聚合目录条目', target: 'gov_resources' }],
+    rules: [],
+    outputSchema: [
+      { name: '地区', type: 'string', description: '地区名称' },
+      { name: '数据量合计', type: 'number', description: '目录登记的数据量合计' },
+    ],
+    caveats: ['目录元数据不含业务明细，结论只反映登记面'],
+  });
+  const fixedSpec = JSON.stringify({
+    inputs: [
+      { name: 'region', type: 'string', required: true, description: '地区名称', maxLength: 20 },
+      { name: 'year_from', type: 'number', required: true, description: '统计年份（起）', minimum: 2015, maximum: 2026, integer: true },
+      { name: 'order_dir', type: 'string', required: true, description: '排序方向', enum: ['降序', '升序'] },
+      { name: 'top_n', type: 'number', required: true, description: '上榜品类数', minimum: 1, maximum: 20, integer: true },
+    ],
+    steps: [{ order: 1, action: '按地区聚合目录条目', target: 'gov_resources' }],
+    rules: [],
+    outputSchema: [
+      { name: '地区', type: 'string', description: '地区名称' },
+      { name: '数据量合计', type: 'number', description: '目录登记的数据量合计' },
+    ],
+    caveats: ['目录元数据不含业务明细，结论只反映登记面'],
+  });
+
+  let retryCalls = 0;
+  const retryPrompts: string[] = [];
+  const flakyChat = async (_system: string, user: string): Promise<string> => {
+    retryCalls += 1;
+    retryPrompts.push(user);
+    return retryCalls === 1 ? zhParamsSpec : fixedSpec;
+  };
+  const retried = await generateSpec(
+    '按地区看外贸数据量', intent, 'spec-retry',
+    { provider: 'openai' }, undefined, undefined, flakyChat,
+  );
+  check('中文参数名第一次被拒后触发重试（恰一次）', retryCalls === 2, `对话调用次数 ${retryCalls}`);
+  check('重试提示词携带失败原因', (retryPrompts[1] ?? '').includes('参数名不合法'));
+  check('重试后采纳修正结果且参数名全为合法标识符', retried.ok === true && (retried.spec?.inputs ?? []).every((p) => /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(p.name)), retried.ok ? (retried.spec?.inputs ?? []).map((p) => p.name).join(',') : (retried.reason ?? ''));
+  check('重试规格的边界声明非空', retried.ok === true && (retried.spec?.caveats ?? []).length > 0);
+
+  const rejected = await generateSpec(
+    '按地区看外贸数据量', intent, 'spec-reject',
+    { provider: 'openai' }, undefined, undefined, async () => zhParamsSpec,
+  );
+  check('两次都被拒时如实报错，不做静默修正', !rejected.ok && (rejected.reason ?? '').includes('参数名不合法'), rejected.reason ?? '意外成功');
+
+  check('系统提示词明确参数名禁中文且给出标识符示例', SPEC_SYSTEM_PROMPT.includes('禁止中文') && SPEC_SYSTEM_PROMPT.includes('"region"'));
 
   for (const f of failures) console.log('✗', f);
   console.log(`段 1/3 意图与规格：${pass}/${pass + failures.length} 通过`);
