@@ -25,12 +25,14 @@ import type { LlmOverride } from './llm-config';
 import { extractJsonObject } from './json';
 import { readOutcome } from './result-store';
 import { signAndDeliverCall } from './sign-deliver';
+import { renderCatalogForPrompt, type CatalogRow } from '@barbican/shared';
 
 /** 探针等待上限：城门 watch + 验签 + 沙箱执行通常 0.5~1.5s。
  *  给到 8s 是为了容忍首次路由编译/GC 停顿；超时按「未执行」处理，不重试——
- *  重试会把一次疑问变成两次摆渡，用户等的是答案，不是探针的重试日志。 */
-const PROBE_TIMEOUT_MS = 8000;
-const POLL_MS = 120;
+ *  重试会把一次疑问变成两次摆渡，用户等的是答案，不是探针的重试日志。
+ *  导出供数据侦察（catalog.ts）共用同一等待口径。 */
+export const PROBE_TIMEOUT_MS = 8000;
+export const POLL_MS = 120;
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
@@ -49,8 +51,10 @@ export const PLAN_SYSTEM_PROMPT = [
   '规则：',
   '1. need 是「必需的字段证据组」：组内任一字段命中即可，组间必须齐备。一个结论一般 1~3 组。',
   '2. 字段词要写成数据目录里可能出现的业务词（如「金额」「月份」「通关时长」），不要写 SQL 表达式。',
+  '   若下方给出了目录检索结果，字段词优先从这些真实条目的「字段」清单与摘录中选取，',
+  '   并在 out 里点明依据哪份资源（如「依据《××数据》」）；没有检索结果时才按业务常识拟词。',
   '3. trend=true 仅用于时间序列/趋势类方案（它需要高频更新数据支撑）。',
-  '4. 至多 6 个方案；只写能回答用户问题的方案，不要凑数。',
+  '4. 至多 6 个方案；只写能回答用户问题的方案，不要凑数。检索结果里找不到承载资源的结论不要写成方案。',
   '5. 不要输出 SQL、不要解释。',
 ].join('\n');
 
@@ -125,8 +129,10 @@ const NO_DATA_PLAN_SET: PlanSet = {
   ],
 };
 
-/** 演示用关键词 → 方案集。真实模型路径不经过这里（见 declarePlanSet）。 */
-const MOCK_PLAN_SETS: { keywords: RegExp; planSet: PlanSet }[] = [
+/** 演示用关键词 → 方案集。真实模型路径不经过这里（见 declarePlanSet）。
+ *  导出供数据侦察（catalog.ts）复用：mock 模式没有自由文本补全能力，
+ *  检索词直接取夹具方案集的领域关键词——它们本来就是按 demo.db 实测选的。 */
+export const MOCK_PLAN_SETS: { keywords: RegExp; planSet: PlanSet }[] = [
   { keywords: /稀土|区块链|光刻机|虚拟货币/, planSet: NO_DATA_PLAN_SET },
   { keywords: /进出口|进口|出口|外贸|海关|口岸|报关|跨境|通关|贸易/, planSet: EXPORT_PLAN_SET },
 ];
@@ -140,18 +146,25 @@ export interface PlanDeclaration {
   reason?: string;
 }
 
-export async function declarePlanSet(question: string, override?: LlmOverride): Promise<PlanDeclaration> {
+export async function declarePlanSet(
+  question: string,
+  override?: LlmOverride,
+  /** 数据侦察取回的相关条目（renderCatalogForPrompt）。给了就要求方案落在真实资源上。 */
+  catalogBlock?: string,
+): Promise<PlanDeclaration> {
   const llm = resolveLlm(override);
   if (llm.provider === 'mock') {
     const fixture = MOCK_PLAN_SETS.find((f) => f.keywords.test(question));
     return fixture ? { planSet: fixture.planSet, notes: [] } : { planSet: null, notes: [] };
   }
   try {
-    const raw = await chatComplete(
-      PLAN_SYSTEM_PROMPT,
-      [`用户问题：${question}`, '只输出 JSON：'].join('\n'),
-      override,
-    );
+    const userPrompt = [
+      `用户问题：${question}`,
+      ...(catalogBlock ? ['', catalogBlock, ''] : []),
+      ...(catalogBlock ? ['以上条目是库里实际存在的数据；方案必须落在这些条目上，不要假设存在清单之外的数据。'] : []),
+      '只输出 JSON：',
+    ].join('\n');
+    const raw = await chatComplete(PLAN_SYSTEM_PROMPT, userPrompt, override);
     const parsed = extractJsonObject(raw);
     if (!parsed) return { planSet: null, notes: [], reason: '模型返回的不是合法 JSON' };
     const normalized = normalizePlanSet(parsed);
@@ -205,19 +218,27 @@ export interface FeasibilityOutcome {
   notes: string[];
 }
 
-/** 段 2 主入口。永不抛错：裁决失败是一种需要如实上报的结果，不是异常。 */
+/** 段 2 主入口。永不抛错：裁决失败是一种需要如实上报的结果，不是异常。
+ *  catalog：段 1.5 数据侦察的结果。检索成功时方案声明带真实条目；失败/空命中时
+ *  降级为「仅凭表结构」，原因写进裁决备注——降级要留痕，不能静默。 */
 export async function runFeasibility(
   question: string,
   intent: IntentSpec,
   override?: LlmOverride,
+  catalog?: { ok: boolean; rows: CatalogRow[]; reason?: string },
 ): Promise<FeasibilityOutcome> {
-  const declaration = await declarePlanSet(question, override);
+  const catalogBlock = catalog?.ok && catalog.rows.length > 0 ? renderCatalogForPrompt(catalog.rows) : undefined;
+  const declaration = await declarePlanSet(question, override, catalogBlock);
+  const notes = [...declaration.notes];
+  if (catalog && !catalog.ok && catalog.reason) {
+    notes.push(`数据侦察未完成：${catalog.reason}（方案按表结构常识声明，未经真实条目校准）`);
+  }
   const planSet = declaration.planSet;
   if (!planSet) {
     // 单表统计类问题没有「方案」可拆，不需要探针；但要说清「没做」而不是「通过」。
     return {
       planSet: null,
-      notes: declaration.notes,
+      notes,
       verdict: assessFeasibility({
         intent,
         planSet: { keywords: [], plans: [] },
@@ -232,14 +253,14 @@ export async function runFeasibility(
   if (!encoded.ok) {
     return {
       planSet,
-      notes: declaration.notes,
+      notes,
       verdict: assessFeasibility({
         intent,
         planSet,
         rows: [],
         probed: false,
         probedNote: `方案集不可用：${encoded.reason}`,
-        declarationNotes: declaration.notes,
+        declarationNotes: notes,
       }),
     };
   }
@@ -249,14 +270,14 @@ export async function runFeasibility(
     log(`可行性探针未完成：${probe.reason}`);
     return {
       planSet,
-      notes: declaration.notes,
+      notes,
       verdict: assessFeasibility({
         intent,
         planSet,
         rows: [],
         probed: false,
         probedNote: probe.reason ?? '探针未返回结果',
-        declarationNotes: declaration.notes,
+        declarationNotes: notes,
       }),
     };
   }
@@ -266,10 +287,10 @@ export async function runFeasibility(
     planSet,
     rows: probe.rows,
     probed: true,
-    declarationNotes: declaration.notes,
+    declarationNotes: notes,
   });
   log(
     `可行性裁决：${verdict.decision}（可落地方案 ${verdict.plans?.filter((p) => p.landableRegions > 0).length ?? 0}/${verdict.plans?.length ?? 0}）`,
   );
-  return { verdict, planSet, notes: declaration.notes };
+  return { verdict, planSet, notes };
 }

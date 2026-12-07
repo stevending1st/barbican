@@ -180,6 +180,9 @@ export async function generateSpec(
   /** 段 2 裁决中的可落地方案（`renderVerdictForPrompt`）。给了就只许覆盖这些方案：
    *  把已判定算不出来的方案写进规格，等于让代码去算一个已知不存在的东西。 */
   verdictBlock?: string,
+  /** 段 1.5 数据侦察取回的相关条目（renderCatalogForPrompt）。规格的取数步骤要落在
+   *  这些真实条目上——规格写「从假设存在的表里取」而库里没有，代码必然空跑。 */
+  catalogBlock?: string,
 ): Promise<SpecGeneration> {
   const llm = resolveLlm(override);
   if (llm.provider === 'mock') return { ok: true, spec: mockSpec(question, intent, specId) };
@@ -187,8 +190,11 @@ export async function generateSpec(
   const userPrompt = [
     `用户原话：${intent.raw}`,
     `已确认意图：对象=${intent.subject.kind}${intent.subject.identityFactors.length ? `（标识：${intent.subject.identityFactors.join('/')}）` : ''}；结论形态=${intent.outputForm}；用途=${intent.usage}；目标=${intent.objective}`,
-    '可用数据（仅表结构与字段语义，无数据行）：',
-    'users(id, name, city, created_at)；gov_resources(resource_name, provider, region, open_type_desc, update_frequency, data_volume, field_list)',
+    '可用数据：',
+    'users 为演示用户表（仅表结构：id, name, city, created_at）。',
+    ...(catalogBlock
+      ? [catalogBlock, '以上是库中实际存在的目录条目；取数步骤（target）只能引用这些真实资源，不得假设清单之外的数据存在。']
+      : ['gov_resources 仅表结构（resource_name, provider, region, open_type_desc, update_frequency, data_volume, field_list）。']),
     ...(verdictBlock ? ['', verdictBlock, ''] : []),
     '注意：库中只有政务数据的目录元数据，没有真实业务记录。若目标需要业务明细，caveats 必须写明这一不可及范围。',
     '只输出 JSON：',

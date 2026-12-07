@@ -9,7 +9,7 @@
   },
   "scripts": {
     "build": "pnpm --filter @barbican/shared build && pnpm -r build",
-    "test": "pnpm --filter @barbican/shared build && pnpm --filter @barbican/barbican exec tsx ../../tests/ast-review.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/sanitize.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/privacy.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/leak-guard.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/admission.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/registry.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/function-call.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/intent.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/intent-policy.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/feasibility.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/session.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/contract.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/spec-edit.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/task-envelope.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/publish.test.ts",
+    "test": "pnpm --filter @barbican/shared build && pnpm --filter @barbican/barbican exec tsx ../../tests/ast-review.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/sanitize.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/privacy.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/leak-guard.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/admission.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/registry.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/function-call.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/intent.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/intent-policy.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/feasibility.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/catalog-search.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/session.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/contract.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/spec-edit.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/task-envelope.test.ts && pnpm --filter @barbican/barbican exec tsx ../../tests/publish.test.ts",
     "gen-keys": "node scripts/gen-keys.mjs",
     "seed-demo": "node scripts/seed-demo-db.mjs",
     "promote": "node scripts/promote-service.mjs",
@@ -18,6 +18,7 @@
     "dev:barbican": "pnpm --filter @barbican/barbican dev",
     "seed-fn": "pnpm --filter @barbican/barbican exec tsx ../../scripts/seed-fn.ts",
     "seed-probe": "pnpm --filter @barbican/barbican exec tsx ../../scripts/seed-probe.ts",
+    "seed-catalog-search": "pnpm --filter @barbican/barbican exec tsx ../../scripts/seed-catalog-search.ts",
     "check-declare": "pnpm --filter @barbican/barbican exec tsx ../../scripts/check-declare.ts"
   },
   "test": "undefined && pnpm --filter @barbican/barbican exec tsx ../../tests/publish.test.ts"

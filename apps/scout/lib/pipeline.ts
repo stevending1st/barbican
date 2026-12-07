@@ -14,6 +14,7 @@ import {
   assessIntent,
   buildIntentDraft,
   describeIntent,
+  renderCatalogForPrompt,
   renderSpecForPrompt,
   renderVerdictForPrompt,
   toIntentSpec,
@@ -32,6 +33,7 @@ import { reviewCode } from './ast-review';
 import { signAndDeliver } from './sign-deliver';
 import { generateSpec } from './spec';
 import { runFeasibility } from './feasibility';
+import { runCatalogSearch } from './catalog';
 
 export type PipelineStage =
   | 'request'
@@ -138,11 +140,23 @@ export async function runPipeline(
   const intent = toIntentSpec(draft, `intent-${randomUUID()}`, policy);
   log(`意图已澄清 · ${describeIntent(intent)}`);
 
+  // ---- 段 1.5：数据侦察 ----
+  // 分析顺序的掉头：不再「AI 先想好要什么、再假设库里有什么」，而是先把库里与问题相关的
+  // 真实条目取回来，连同问题一起交给 AI——由 AI 判断哪些数据对回答有用，方案与规格里的
+  // 每个字段词都能落到一份真实资源上。检索走与探针相同的签名通道（域 1 不直接碰库）；
+  // 失败不阻断流程，但降级原因会写进裁决备注（见 runFeasibility）。
+  const catalog = await runCatalogSearch(question, override);
+  log(
+    catalog.ok
+      ? `数据侦察：检索词 [${catalog.keywords.join(' / ')}]，取回 ${catalog.rows.length} 条相关资源`
+      : `数据侦察跳过：${catalog.reason ?? '未执行'}`,
+  );
+
   // ---- 段 2：可行性裁决 ----
   // 位置在段 3 之前：不可行的需求不该先花一次规格生成与一次代码生成才被发现。
   // 裁决规则在平台侧（shared/feasibility.ts），证据由域 3 的探针取——方案集是声明，
   // 不再是生成代码里那段没人审得了的 PLANS 数组。
-  const feasibility = await runFeasibility(question, intent, override);
+  const feasibility = await runFeasibility(question, intent, override, catalog);
   const verdict = feasibility.verdict;
   if (verdict.decision === 'unknown') {
     // 探针没跑成不等于可行：照实说「没做」，并把原因带进结果页。
@@ -166,7 +180,8 @@ export async function runPipeline(
 
   // ---- 段 3：算法规格 ----
   const verdictBlock = renderVerdictForPrompt(verdict);
-  const specResult = await generateSpec(question, intent, `spec-${randomUUID()}`, override, verdictBlock);
+  const catalogBlock = catalog.ok && catalog.rows.length > 0 ? renderCatalogForPrompt(catalog.rows) : undefined;
+  const specResult = await generateSpec(question, intent, `spec-${randomUUID()}`, override, verdictBlock, catalogBlock);
   if (!specResult.ok || !specResult.spec) {
     log(`算法规格生成失败：${specResult.reason ?? '未知原因'}`);
     return { ok: false, stage: 'spec', reason: `算法规格生成失败：${specResult.reason ?? '未知原因'}` };

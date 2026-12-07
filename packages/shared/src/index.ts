@@ -4,5 +4,6 @@ export * from './capability.js';
 export * from './limits.js';
 export * from './pipeline.js';
 export * from './feasibility.js';
+export * from './catalog-search.js';
 export * from './intent.js';
 export * from './contract.js';
