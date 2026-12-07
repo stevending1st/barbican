@@ -23,6 +23,7 @@ import {
 import { chatComplete, resolveLlm } from './llm';
 import type { LlmOverride } from './llm-config';
 import { extractJsonObject } from './json';
+import { REAL_DATA_BLOCK } from './real-data';
 import { readOutcome } from './result-store';
 import { signAndDeliverCall } from './sign-deliver';
 import { renderCatalogForPrompt, type CatalogRow } from '@barbican/shared';
@@ -160,8 +161,11 @@ export async function declarePlanSet(
   try {
     const userPrompt = [
       `用户问题：${question}`,
+      REAL_DATA_BLOCK,
       ...(catalogBlock ? ['', catalogBlock, ''] : []),
-      ...(catalogBlock ? ['以上条目是库里实际存在的数据；方案必须落在这些条目上，不要假设存在清单之外的数据。'] : []),
+      ...(catalogBlock ? ['以上条目是库里实际存在的数据；方案必须落在这些条目上，不要假设存在清单之外的数据。',
+        '有明细快照（resource_data 有该 source_code 的行）承载的方案优先声明为「基于真实明细的聚合」，',
+        '只有目录条目没有快照的方案才声明为「数据获取/授权路线」。'] : []),
       '只输出 JSON：',
     ].join('\n');
     const raw = await chatComplete(PLAN_SYSTEM_PROMPT, userPrompt, override);
