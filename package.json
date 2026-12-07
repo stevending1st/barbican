@@ -19,7 +19,9 @@
     "seed-fn": "pnpm --filter @barbican/barbican exec tsx ../../scripts/seed-fn.ts",
     "seed-probe": "pnpm --filter @barbican/barbican exec tsx ../../scripts/seed-probe.ts",
     "seed-catalog-search": "pnpm --filter @barbican/barbican exec tsx ../../scripts/seed-catalog-search.ts",
-    "check-declare": "pnpm --filter @barbican/barbican exec tsx ../../scripts/check-declare.ts"
+    "check-declare": "pnpm --filter @barbican/barbican exec tsx ../../scripts/check-declare.ts",
+    "seed-region-stats": "pnpm --filter @barbican/barbican exec tsx ../../scripts/seed-region-stats.ts",
+    "harvest-resource-data": "pnpm --filter @barbican/barbican exec tsx ../../scripts/harvest-resource-data.ts"
   },
   "test": "undefined && pnpm --filter @barbican/barbican exec tsx ../../tests/publish.test.ts"
 }
